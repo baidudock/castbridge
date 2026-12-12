@@ -72,7 +72,7 @@
 castbridge/
   core/       discovery.py  config.py  logging.py  cli.py
   sender/     capture/{wgc,dxgi,gdi}.py  encoder.py  probe.py  session.py
-              protocol/{hap,rtsp,flv,seal}.py  timing/{ntp,ptp}.py
+              protocol/{flv,h264,seal,hap,rtsp,plist}.py  timing/{ntp,ptp}.py
   receiver/   render.py  audio.py  bridge.py      # 封装 vendor/uxplay 的输出
   ui/         tray.py  window.py  i18n.py
   tests/      unit/  fake_tv/  integration/

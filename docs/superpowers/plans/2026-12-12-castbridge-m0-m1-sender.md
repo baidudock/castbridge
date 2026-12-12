@@ -1,0 +1,3683 @@
+# CastBridge M0+M1 实施计划：仓库骨架 + 发送端协议链路
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 搭起 CastBridge 仓库骨架与 CI，并实现 AirPlay 镜像**发送端**的完整协议链路（发现 → 配对 → RTSP 会话 → FLV/密封推流 → NTP 授时），用假电视桩证明「发出的帧能被 FFmpeg 解回来」。
+
+**Architecture:** 三层结构。`core/` 放共享内核（配置、日志、mDNS 发现、CLI）；`sender/` 放功能 1 的发送端（采集、编码、协议、授时）；`tests/fake_tv/` 放一台可解密的假电视，让整条链路无需真电视即可端到端验证。协议层参考 MIT 的 MirrorBridge 实现（保留版权声明），配对与发现复用 MIT 的 pyatv。
+
+**Tech Stack:** Python 3.12（venv 在 `<repo>/.venv`）、`zeroconf` 0.154.1、`pyatv` 0.18.0、`cryptography` 51.0.1、`windows-capture` 2.0.1、`dxcam` 0.3.0、`av` 19.1.0、PySide6 6.12.1、FFmpeg 9.1（系统 PATH）、pytest 9.2.0、GitHub Actions。
+
+## Global Constraints
+
+- Python 版本固定 **3.12**，只用 `<repo>/.venv\Scripts\python.exe`，不用系统 Python 3.14。
+- pip 索引用 **清华源** `https://pypi.tuna.tsinghua.edu.cn/simple`。**禁止使用 `pyzeroconf`**（所有镜像 404），只能用 `zeroconf`。
+- 本机 FFmpeg **无 `ddagrab`、无 `gfxcapture`**，采集只能走 `windows-capture`(WGC) / `dxcam`(DXGI) / GDI 三级降级。
+- 编码器候选顺序固定：`h264_qsv` → `h264_nvenc` → `h264_mf` → `libx264`。
+- 许可：仓库整体 **GPL-3.0**。凡改编自 MirrorBridge 的文件，**文件头必须保留** MIT 版权声明并注明改编自 `github.com/draczer01/mirrorbridge`。
+- 命名：包名 `castbridge`，测试包 `tests`，全部公开函数/类带类型注解与英文 docstring；面向用户的文案用中文。
+- 本阶段**不做**：真电视联调（M2）、UxPlay 接收端（M3）、UI/托盘（M4）、Apple TV/FairPlay 路径。
+- 每个任务结束必须 `git commit`，提交信息用 conventional commits + 中文描述。
+- 运行测试统一用：`.\.venv\Scripts\python.exe -m pytest -q`
+
+---
+
+## File Structure
+
+```
+castbridge/
+  __init__.py              __version__，包入口
+  py.typed                 空文件，标记类型信息
+  core/
+    __init__.py
+    config.py              Settings、ConfigStore（设置 + 配对凭据持久化）
+    logging.py             结构化日志 + LatencyTracker 时延统计
+    discovery.py           AirPlayReceiver、parse_txt_record、discover
+    cli.py                 scan / doctor / send 子命令
+  sender/
+    __init__.py
+    capture.py             采集后端选择（WGC → DXGI → GDI）
+    encoder.py             编码器探测与 FFmpeg 命令构建
+    probe.py               SETUP 形态探测与记忆（本阶段只留接口）
+    session.py             发送会话编排
+    protocol/
+      __init__.py
+      flv.py               FLV 容器读写（改编自 MirrorBridge，MIT）
+      h264.py              avcC 记录与 SPS 解析
+      seal.py              会话密钥派生 + ChaCha20-Poly1305 密封
+      hap.py               HAP 配对与 pair-verify（封装 pyatv）
+      rtsp.py              RTSP 客户端（ANNOUNCE/SETUP/RECORD/FLUSH）
+      plist.py             最小 bplist00 写入器
+    timing/
+      __init__.py
+      ntp.py               NTP 授时应答
+tests/
+  conftest.py
+  unit/                    单元测试
+  fake_tv/                 假电视桩
+  integration/             端到端
+docs/
+  superpowers/specs/       设计规格
+  superpowers/plans/       本计划
+```
+
+---
+
+### Task 1: 仓库骨架、打包元数据与 CI
+
+**Files:**
+- Create: `pyproject.toml`
+- Create: `castbridge/__init__.py`
+- Create: `castbridge/py.typed`
+- Create: `castbridge/core/__init__.py`
+- Create: `castbridge/sender/__init__.py`
+- Create: `castbridge/sender/protocol/__init__.py`
+- Create: `castbridge/sender/timing/__init__.py`
+- Create: `tests/__init__.py`
+- Create: `tests/unit/__init__.py`
+- Create: `tests/conftest.py`
+- Create: `.github/workflows/ci.yml`
+- Create: `README.md`
+
+**Interfaces:**
+- Consumes: 无
+- Produces: 包 `castbridge`，属性 `castbridge.__version__`（字符串 `"0.1.0"`）；pytest 可从仓库根导入 `castbridge`
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_package.py`：
+
+```python
+def test_version_is_exposed():
+    import castbridge
+    assert castbridge.__version__ == "0.1.0"
+
+
+def test_subpackages_importable():
+    import castbridge.core
+    import castbridge.sender
+    import castbridge.sender.protocol
+    import castbridge.sender.timing
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_package.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/__init__.py`：
+
+```python
+"""CastBridge: AirPlay 镜像发送端与接收端（Windows）。"""
+
+__version__ = "0.1.0"
+```
+
+`castbridge/py.typed` 留空。其余 `__init__.py` 留空（`castbridge/core/__init__.py` 除外，它也可为空）。
+
+`pyproject.toml`：
+
+```toml
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "castbridge"
+version = "0.1.0"
+description = "AirPlay 镜像投屏软件：PC 投到电视，苹果设备投到本机"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "zeroconf>=0.154.0",
+    "pyatv>=0.18.0",
+    "cryptography>=51.0.0",
+    "windows-capture>=2.0.1",
+    "dxcam>=0.3.0",
+    "av>=19.0.0",
+    "sounddevice>=0.5.6",
+    "numpy>=2.5.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.2.0", "pytest-timeout>=2.4.0", "pyinstaller>=6.22.0"]
+
+[project.scripts]
+castbridge = "castbridge.core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["castbridge*"]
+
+[tool.setuptools.package-data]
+castbridge = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+```
+
+`.github/workflows/ci.yml`：
+
+```yaml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+      - run: python -m pytest -q
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -e ".[dev]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+      - name: 仅跑协议层单测（无 Windows 依赖）
+        run: python -m pytest -q tests/unit
+```
+
+`README.md` 写入项目名、一句话简介、许可（GPL-3.0）、当前阶段（M0+M1）与构建/测试命令。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_package.py -q`
+Expected: PASS（2 passed）
+
+再跑一次全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: PASS
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add pyproject.toml castbridge tests .github README.md
+git commit -m "feat(core): 初始化仓库骨架、打包元数据与 CI"
+```
+
+---
+
+### Task 2: 结构化日志与时延统计
+
+**Files:**
+- Create: `castbridge/core/logging.py`
+- Create: `tests/unit/test_logging.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `setup_logging(level: str = "INFO", logfile: Path | None = None) -> None`
+  - `get_logger(name: str) -> logging.Logger`
+  - `class LatencyTracker`：`add(stage: str, ms: float)`、`snapshot() -> dict[str, float]`、`report() -> str`、`reset() -> None`；每个 stage 记录中位数与 p95
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_logging.py`：
+
+```python
+from castbridge.core.logging import LatencyTracker, get_logger, setup_logging
+
+
+def test_tracker_reports_median_and_p95():
+    tracker = LatencyTracker()
+    for value in (10.0, 20.0, 30.0, 40.0):
+        tracker.add("capture", value)
+    snapshot = tracker.snapshot()
+    assert snapshot["capture"]["count"] == 4
+    assert snapshot["capture"]["median"] == 25.0
+    assert snapshot["capture"]["p95"] >= snapshot["capture"]["median"]
+
+
+def test_tracker_reset_clears_stages():
+    tracker = LatencyTracker()
+    tracker.add("capture", 1.0)
+    tracker.reset()
+    assert tracker.snapshot() == {}
+
+
+def test_report_mentions_stage():
+    tracker = LatencyTracker()
+    tracker.add("encode", 7.5)
+    assert "encode" in tracker.report()
+
+
+def test_setup_logging_writes_file(tmp_path):
+    logfile = tmp_path / "castbridge.log"
+    setup_logging("DEBUG", logfile)
+    get_logger("test").debug("hello")
+    logging.shutdown()
+    assert "hello" in logfile.read_text(encoding="utf-8")
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_logging.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.core.logging'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/core/logging.py`：
+
+```python
+"""结构化日志与管线时延统计。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import statistics
+import sys
+from pathlib import Path
+
+LOGGER_NAME = "castbridge"
+
+
+def setup_logging(level: str = "INFO", logfile: Path | None = None) -> None:
+    """配置根日志器：控制台 + 可选文件。重复调用会先清空已有 handler。"""
+    root = logging.getLogger(LOGGER_NAME)
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        handler.close()
+
+    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)-7s %(name)s %(message)s", "%H:%M:%S"
+    )
+
+    console = logging.StreamHandler(sys.stderr)
+    console.setFormatter(formatter)
+    root.addHandler(console)
+
+    if logfile is not None:
+        logfile.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(logfile, encoding="utf-8")
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)-7s %(name)s %(message)s")
+        )
+        root.addHandler(file_handler)
+
+    root.propagate = False
+
+
+def get_logger(name: str) -> logging.Logger:
+    """取得带统一前缀的子日志器。"""
+    if name.startswith(LOGGER_NAME):
+        return logging.getLogger(name)
+    return logging.getLogger(f"{LOGGER_NAME}.{name}")
+
+
+class LatencyTracker:
+    """按阶段累计时延样本，输出中位数与 p95。"""
+
+    def __init__(self) -> None:
+        self._samples: dict[str, list[float]] = {}
+
+    def add(self, stage: str, ms: float) -> None:
+        self._samples.setdefault(stage, []).append(float(ms))
+
+    def snapshot(self) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for stage, values in self._samples.items():
+            ordered = sorted(values)
+            p95_index = max(0, min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1)))))
+            out[stage] = {
+                "count": float(len(ordered)),
+                "median": statistics.median(ordered),
+                "p95": ordered[p95_index],
+                "max": ordered[-1],
+            }
+        return out
+
+    def report(self) -> str:
+        return json.dumps(self.snapshot(), ensure_ascii=False, sort_keys=True)
+
+    def reset(self) -> None:
+        self._samples.clear()
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_logging.py -q`
+Expected: PASS（4 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/core/logging.py tests/unit/test_logging.py
+git commit -m "feat(core): 新增结构化日志与管线时延统计"
+```
+
+---
+
+### Task 3: 配置与配对凭据存储
+
+**Files:**
+- Create: `castbridge/core/config.py`
+- Create: `tests/unit/test_config.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `@dataclass class Settings`：`device_name: str = "CastBridge"`、`resolution: str = "1080p"`、`fps: int = 60`、`bitrate_kbps: int = 15000`、`latency_profile: str = "normal"`（`low`/`normal`/`smooth`）、`include_audio: bool = True`、`log_level: str = "INFO"`、`log_to_file: bool = True`
+  - `@dataclass class Pairing`：`device_id: str`、`name: str`、`address: str`、`credentials: dict[str, str]`（pyatv 序列化后的凭据字符串及其元数据）
+  - `class ConfigStore`：`__init__(root: Path | None = None)`（默认 `%APPDATA%/CastBridge`）；属性 `settings_path: Path`、`pairings_path: Path`；方法 `load() -> Settings`、`save(settings: Settings) -> None`、`load_pairings() -> dict[str, Pairing]`、`save_pairing(pairing: Pairing) -> None`、`remove_pairing(device_id: str) -> None`
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_config.py`：
+
+```python
+import json
+
+from castbridge.core.config import ConfigStore, Pairing, Settings
+
+
+def test_defaults_when_missing(tmp_path):
+    store = ConfigStore(tmp_path)
+    settings = store.load()
+    assert settings.resolution == "1080p"
+    assert settings.fps == 60
+
+
+def test_save_and_load_roundtrip(tmp_path):
+    store = ConfigStore(tmp_path)
+    settings = Settings(device_name="客厅", fps=30)
+    store.save(settings)
+    assert store.load().device_name == "客厅"
+    assert store.load().fps == 30
+
+
+def test_pairing_persisted_and_removed(tmp_path):
+    store = ConfigStore(tmp_path)
+    pairing = Pairing(
+        device_id="AA:BB:CC:DD:EE:FF",
+        name="客厅电视",
+        address="192.168.1.50",
+        credentials={"payload": "opaque"},
+    )
+    store.save_pairing(pairing)
+    loaded = store.load_pairings()
+    assert loaded["AA:BB:CC:DD:EE:FF"].name == "客厅电视"
+    store.remove_pairing("AA:BB:CC:DD:EE:FF")
+    assert store.load_pairings() == {}
+
+
+def test_settings_file_is_json(tmp_path):
+    store = ConfigStore(tmp_path)
+    store.save(Settings())
+    data = json.loads(store.settings_path.read_text(encoding="utf-8"))
+    assert data["fps"] == 60
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_config.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.core.config'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/core/config.py`：
+
+```python
+"""用户设置与配对凭据的持久化。"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class Settings:
+    """用户可调的应用设置。"""
+
+    device_name: str = "CastBridge"
+    resolution: str = "1080p"
+    fps: int = 60
+    bitrate_kbps: int = 15000
+    latency_profile: str = "normal"
+    include_audio: bool = True
+    log_level: str = "INFO"
+    log_to_file: bool = True
+
+
+@dataclass
+class Pairing:
+    """与某台接收端建立的配对凭据。"""
+
+    device_id: str
+    name: str
+    address: str
+    credentials: dict[str, str] = field(default_factory=dict)
+
+
+def default_root() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "CastBridge"
+
+
+class ConfigStore:
+    """读写 settings.json 与 pairings.json。"""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = Path(root) if root is not None else default_root()
+        self.settings_path = self.root / "settings.json"
+        self.pairings_path = self.root / "pairings.json"
+
+    def load(self) -> Settings:
+        if not self.settings_path.exists():
+            return Settings()
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return Settings()
+        known = {f for f in Settings.__dataclass_fields__}
+        return Settings(**{k: v for k, v in data.items() if k in known})
+
+    def save(self, settings: Settings) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.settings_path.write_text(
+            json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    def load_pairings(self) -> dict[str, Pairing]:
+        if not self.pairings_path.exists():
+            return {}
+        try:
+            data = json.loads(self.pairings_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        out: dict[str, Pairing] = {}
+        for device_id, item in data.items():
+            out[device_id] = Pairing(
+                device_id=device_id,
+                name=item.get("name", device_id),
+                address=item.get("address", ""),
+                credentials=item.get("credentials", {}),
+            )
+        return out
+
+    def save_pairing(self, pairing: Pairing) -> None:
+        pairings = self.load_pairings()
+        pairings[pairing.device_id] = pairing
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.pairings_path.write_text(
+            json.dumps(
+                {k: asdict(v) for k, v in pairings.items()},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    def remove_pairing(self, device_id: str) -> None:
+        pairings = self.load_pairings()
+        if device_id in pairings:
+            del pairings[device_id]
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.pairings_path.write_text(
+                json.dumps(
+                    {k: asdict(v) for k, v in pairings.items()},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_config.py -q`
+Expected: PASS（4 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/core/config.py tests/unit/test_config.py
+git commit -m "feat(core): 新增设置与配对凭据持久化"
+```
+
+---
+
+### Task 4: mDNS 发现 AirPlay 接收端
+
+**Files:**
+- Create: `castbridge/core/discovery.py`
+- Create: `tests/unit/test_discovery.py`
+
+**Interfaces:**
+- Consumes: `castbridge.core.logging.get_logger`
+- Produces:
+  - `FEATURE_VIDEO_MIRROR = 0x00000001`（bit 0：支持视频镜像）
+  - `FEATURE_NEEDS_FAIRPLAY = 0x00004000`（bit 14：需 Apple FairPlay 握手）
+  - `@dataclass(frozen=True) class AirPlayReceiver`：`name: str`、`address: str`、`port: int`、`device_id: str`、`model: str`、`features: int`、`src_vers: str`、`vv: str`、`pk: str`；属性 `supports_mirroring: bool`、`needs_fairplay: bool`
+  - `parse_txt_record(name: str, address: str, port: int, txt: Mapping[str, str]) -> AirPlayReceiver`
+  - `discover(timeout: float = 3.0) -> list[AirPlayReceiver]`（浏览器服务类型 `_airplay._tcp`）
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_discovery.py`：
+
+```python
+from castbridge.core.discovery import (
+    FEATURE_NEEDS_FAIRPLAY,
+    FEATURE_VIDEO_MIRROR,
+    parse_txt_record,
+)
+
+
+def test_parse_txt_record_reads_known_keys():
+    receiver = parse_txt_record(
+        "客厅电视",
+        "192.168.1.50",
+        7000,
+        {
+            "deviceid": "AA:BB:CC:DD:EE:FF",
+            "model": "TCL55C6M",
+            "features": "0x5A7FFFF7",
+            "srcvers": "770.8.1",
+            "vv": "1",
+            "pk": "abc",
+        },
+    )
+    assert receiver.device_id == "AA:BB:CC:DD:EE:FF"
+    assert receiver.model == "TCL55C6M"
+    assert receiver.src_vers == "770.8.1"
+
+
+def test_supports_mirroring_when_bit0_set():
+    receiver = parse_txt_record(
+        "tv", "1.2.3.4", 7000, {"features": hex(FEATURE_VIDEO_MIRROR)}
+    )
+    assert receiver.supports_mirroring is True
+    assert receiver.needs_fairplay is False
+
+
+def test_needs_fairplay_when_bit14_set():
+    receiver = parse_txt_record(
+        "atv", "1.2.3.4", 7000, {"features": hex(FEATURE_NEEDS_FAIRPLAY)}
+    )
+    assert receiver.needs_fairplay is True
+
+
+def test_missing_features_defaults_to_zero():
+    receiver = parse_txt_record("tv", "1.2.3.4", 7000, {})
+    assert receiver.features == 0
+    assert receiver.supports_mirroring is False
+    assert receiver.device_id == ""
+
+
+def test_features_accepts_decimal_and_hex():
+    receiver = parse_txt_record("tv", "1.2.3.4", 7000, {"features": "1"})
+    assert receiver.features == 1
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_discovery.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.core.discovery'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/core/discovery.py`：
+
+```python
+"""通过 mDNS 发现局域网内的 AirPlay 接收端。"""
+
+from __future__ import annotations
+
+import socket
+from dataclasses import dataclass
+from typing import Mapping
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+SERVICE_TYPE = "_airplay._tcp"
+
+FEATURE_VIDEO_MIRROR = 0x00000001
+FEATURE_NEEDS_FAIRPLAY = 0x00004000
+
+
+@dataclass(frozen=True)
+class AirPlayReceiver:
+    """一台 AirPlay 接收端（Apple TV / 第三方 AirPlay 2 电视）。"""
+
+    name: str
+    address: str
+    port: int
+    device_id: str = ""
+    model: str = ""
+    features: int = 0
+    src_vers: str = ""
+    vv: str = ""
+    pk: str = ""
+
+    @property
+    def supports_mirroring(self) -> bool:
+        return bool(self.features & FEATURE_VIDEO_MIRROR)
+
+    @property
+    def needs_fairplay(self) -> bool:
+        return bool(self.features & FEATURE_NEEDS_FAIRPLAY)
+
+
+def _parse_features(raw: str) -> int:
+    raw = (raw or "").strip()
+    if not raw:
+        return 0
+    try:
+        return int(raw, 0)
+    except ValueError:
+        LOGGER.warning("无法解析 features=%r，按 0 处理", raw)
+        return 0
+
+
+def parse_txt_record(
+    name: str, address: str, port: int, txt: Mapping[str, str]
+) -> AirPlayReceiver:
+    """把 mDNS 的 TXT 记录解析成 AirPlayReceiver。"""
+    txt = {str(k): str(v) for k, v in (txt or {}).items()}
+    return AirPlayReceiver(
+        name=name,
+        address=address,
+        port=port,
+        device_id=txt.get("deviceid", ""),
+        model=txt.get("model", ""),
+        features=_parse_features(txt.get("features", "")),
+        src_vers=txt.get("srcvers", ""),
+        vv=txt.get("vv", ""),
+        pk=txt.get("pk", ""),
+    )
+
+
+def _decode(value: bytes) -> str:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("utf-8", "replace")
+
+
+def discover(timeout: float = 3.0) -> list[AirPlayReceiver]:
+    """浏览 _airplay._tcp，返回超时前发现的接收端列表。"""
+    from zeroconf import ServiceBrowser, Zeroconf
+
+    found: dict[str, AirPlayReceiver] = {}
+
+    class _Listener:
+        def add_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            try:
+                info = zc.get_service_info(type_, name, timeout=int(timeout * 1000))
+            except Exception:  # noqa: BLE001 - 单个服务失败不应中断扫描
+                LOGGER.exception("读取服务信息失败: %s", name)
+                return
+            if info is None:
+                return
+            addresses = info.parsed_addresses() if hasattr(info, "parsed_addresses") else []
+            if not addresses:
+                raw = info.addresses or []
+                addresses = [socket.inet_ntoa(addr) for addr in raw]
+            if not addresses:
+                return
+            txt = {
+                _decode(key): _decode(value)
+                for key, value in (info.properties or {}).items()
+            }
+            receiver = parse_txt_record(name, addresses[0], info.port or 7000, txt)
+            found[name] = receiver
+
+        def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            self.add_service(zc, type_, name)
+
+        def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            found.pop(name, None)
+
+    zeroconf = Zeroconf()
+    try:
+        browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listeners=[_Listener()])
+        import time
+
+        time.sleep(timeout)
+        browser.cancel()
+    finally:
+        zeroconf.close()
+
+    return sorted(found.values(), key=lambda item: item.name)
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_discovery.py -q`
+Expected: PASS（5 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/core/discovery.py tests/unit/test_discovery.py
+git commit -m "feat(core): 新增 mDNS 发现 AirPlay 接收端"
+```
+
+---
+
+### Task 5: FLV 容器读写
+
+**Files:**
+- Create: `castbridge/sender/protocol/flv.py`
+- Create: `tests/unit/test_flv.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `TAG_VIDEO = 9`、`CODEC_AVC = 7`
+  - `class FlvError(ValueError)`
+  - `@dataclass(frozen=True) class VideoTag`：`kind: str`（`"config"`/`"frame"`/`"end"`）、`dts_ms: int`、`pts_ms: int`、`keyframe: bool`、`data: bytes`
+  - `class FlvReader`：`feed(chunk: bytes) -> list[VideoTag]`、属性 `tags: int`
+  - `write_header() -> bytes`
+  - `write_video_tag(kind: str, timestamp_ms: int, data: bytes, keyframe: bool = False, cts_ms: int = 0) -> bytes`
+
+**上游来源**：本文件改编自 [MirrorBridge](https://github.com/draczer01/mirrorbridge) 的 `mirrorbridge/mirror/flv.py`（MIT 许可），文件头必须保留原版权声明并注明改编。
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_flv.py`：
+
+```python
+from castbridge.sender.protocol.flv import (
+    FlvError,
+    FlvReader,
+    VideoTag,
+    write_header,
+    write_video_tag,
+)
+
+
+def test_reader_returns_config_then_frame():
+    stream = write_header()
+    stream += write_video_tag("config", 0, b"\x01\x64\x00\x1f", keyframe=True)
+    stream += write_video_tag("frame", 33, b"\x00\x00\x00\x02\x65", keyframe=True)
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert [tag.kind for tag in tags] == ["config", "frame"]
+    assert tags[0].data == b"\x01\x64\x00\x1f"
+    assert tags[1].keyframe is True
+    assert reader.tags == 2
+
+
+def test_reader_handles_partial_chunks():
+    stream = write_header() + write_video_tag("frame", 40, b"\xaa\xbb", keyframe=True)
+    reader = FlvReader()
+    collected = []
+    for index in range(len(stream)):
+        collected.extend(reader.feed(stream[index : index + 1]))
+    assert len(collected) == 1
+    assert collected[0].data == b"\xaa\xbb"
+    assert collected[0].dts_ms == 40
+
+
+def test_non_frame_tag_is_ignored():
+    reader = FlvReader()
+    assert reader.feed(write_header()) == []
+
+
+def test_reader_rejects_non_flv_stream():
+    reader = FlvReader()
+    try:
+        reader.feed(b"NOTFLV\x00\x00\x00\x09")
+    except FlvError:
+        return
+    raise AssertionError("应当抛出 FlvError")
+
+
+def test_video_tag_dataclass_defaults():
+    tag = VideoTag("frame", 1, 2, False, b"x")
+    assert tag.pts_ms == 2
+    assert tag.keyframe is False
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_flv.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.protocol.flv'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/protocol/flv.py` 顶部保留 MIT 声明：
+
+```python
+# SPDX-License-Identifier: MIT
+#
+# 本文件改编自 MirrorBridge (https://github.com/draczer01/mirrorbridge) 的
+# mirrorbridge/mirror/flv.py，MIT 许可，版权归原作者所有。
+# 改编内容：模块路径、类型注解补充、中文 docstring。
+"""FLV 容器的读写。
+
+AirPlay 镜像的视频不是裸 H.264，而是包在 FLV 里：每个 tag 自带长度，帧到齐即可用，
+不用等下一帧来判定边界。tag 还带毫秒时间戳、关键帧标志，开头处带 FFmpeg 写出的 avcC。
+
+布局（Adobe FLV 10.1, E.4）：9 字节头 "FLV" 01 flags offset，随后每个 tag 为
+PreviousTagSize(u32) + type(8 音频 / 9 视频 / 18 脚本) + data size(u24) +
+timestamp(u24 + 高位字节) + stream id(u24) + data。
+视频 tag 的 data 以帧类型与 codec(7=AVC) 开头，再是 AVCPacketType
+(0=avcC, 1=NAL 单元, 2=序列结束) 与 composition time offset(SI24, 毫秒)。
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+from typing import Optional
+
+TAG_VIDEO = 9
+CODEC_AVC = 7
+CONFIG, FRAME, END = "config", "frame", "end"
+_ENHANCED_KINDS = {0: CONFIG, 1: FRAME, 2: END, 3: FRAME}
+
+
+class FlvError(ValueError):
+    """流不是带 H.264 的 FLV。"""
+
+
+@dataclass(frozen=True)
+class VideoTag:
+    """一个已解出的视频 tag。"""
+
+    kind: str
+    dts_ms: int
+    pts_ms: int
+    keyframe: bool
+    data: bytes
+
+
+def _si24(data: bytes) -> int:
+    value = int.from_bytes(data, "big")
+    return value - (1 << 24) if value & 0x800000 else value
+
+
+def _video_tag(data: bytes, timestamp: int) -> Optional[VideoTag]:
+    first = data[0]
+    if first & 0x80:
+        keyframe = (first >> 4) & 0x07 == 1
+        packet = first & 0x0F
+        if data[1:5] != b"avc1":
+            raise FlvError(f"FFmpeg 发来的是 {bytes(data[1:5])!r}，不是 H.264")
+        kind = _ENHANCED_KINDS.get(packet)
+        if kind is None:
+            return None
+        if packet == 1:
+            return VideoTag(kind, timestamp, timestamp + _si24(data[5:8]), keyframe, data[8:])
+        return VideoTag(kind, timestamp, timestamp, keyframe, data[5:])
+    if first & 0x0F != CODEC_AVC:
+        raise FlvError(f"FLV 视频 codec 是 {first & 0x0F}，不是 H.264")
+    if len(data) < 5:
+        return None
+    keyframe = first >> 4 == 1
+    kind = {0: CONFIG, 1: FRAME, 2: END}.get(data[1])
+    if kind is None:
+        return None
+    return VideoTag(kind, timestamp, timestamp + _si24(data[2:5]), keyframe, data[5:])
+
+
+class FlvReader:
+    """喂入字节流，每凑齐一个 tag 就返回。"""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self._header_done = False
+        self.tags = 0
+
+    def feed(self, chunk: bytes) -> list[VideoTag]:
+        self._buf += chunk
+        out: list[VideoTag] = []
+        buf = self._buf
+        pos = 0
+        if not self._header_done:
+            if len(buf) < 9:
+                return out
+            if buf[:3] != b"FLV":
+                raise FlvError("流没有以 FLV 头开始")
+            pos = struct.unpack_from(">I", buf, 5)[0] + 4
+            if len(buf) < pos:
+                return out
+            self._header_done = True
+        while len(buf) - pos >= 11:
+            kind = buf[pos] & 0x1F
+            size = int.from_bytes(buf[pos + 1 : pos + 4], "big")
+            if len(buf) - pos < 11 + size + 4:
+                break
+            timestamp = int.from_bytes(buf[pos + 4 : pos + 7], "big") | (buf[pos + 7] << 24)
+            if timestamp & 0x80000000:
+                timestamp -= 1 << 32
+            data = bytes(buf[pos + 11 : pos + 11 + size])
+            pos += 11 + size + 4
+            self.tags += 1
+            if kind == TAG_VIDEO and data:
+                tag = _video_tag(data, timestamp)
+                if tag is not None:
+                    out.append(tag)
+        if pos:
+            del buf[:pos]
+        return out
+
+
+def write_header() -> bytes:
+    """只有视频轨的 FLV 头。"""
+    return b"FLV\x01\x01" + struct.pack(">I", 9) + struct.pack(">I", 0)
+
+
+def write_video_tag(
+    kind: str, timestamp_ms: int, data: bytes, keyframe: bool = False, cts_ms: int = 0
+) -> bytes:
+    """一个 AVC 视频 tag 及其 PreviousTagSize。"""
+    packet = {CONFIG: 0, FRAME: 1, END: 2}[kind]
+    body = bytes([(0x10 if keyframe or kind == CONFIG else 0x20) | CODEC_AVC, packet])
+    body += (cts_ms & 0xFFFFFF).to_bytes(3, "big") + data
+    ts = timestamp_ms & 0xFFFFFFFF
+    header = bytes([TAG_VIDEO]) + len(body).to_bytes(3, "big") + (ts & 0xFFFFFF).to_bytes(3, "big")
+    header += bytes([ts >> 24]) + b"\x00\x00\x00"
+    return header + body + struct.pack(">I", 11 + len(body))
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_flv.py -q`
+Expected: PASS（5 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/protocol/flv.py tests/unit/test_flv.py
+git commit -m "feat(sender): 新增 FLV 容器读写（改编自 MirrorBridge，MIT）"
+```
+
+---
+
+### Task 6: avcC 记录与 SPS 解析
+
+**Files:**
+- Create: `castbridge/sender/protocol/h264.py`
+- Create: `tests/unit/test_h264.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `@dataclass(frozen=True) class AvcConfig`：`data: bytes`（完整 avcC 记录）、`width: int`、`height: int`、`profile: int`、`level: int`、`sps: bytes`、`pps: bytes`
+  - `parse_avcc(data: bytes) -> AvcConfig`
+  - `build_avcc(sps: bytes, pps: bytes) -> bytes`
+  - `iter_nal_units(payload: bytes) -> list[bytes]`（FLV 帧负载是 4 字节长度前缀的 NAL 序列）
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_h264.py`：
+
+```python
+from castbridge.sender.protocol.h264 import (
+    build_avcc,
+    iter_nal_units,
+    parse_avcc,
+)
+
+# 由 FFmpeg (libx264, 320x240, ultrafast) 实际产出的 SPS/PPS
+SPS = bytes.fromhex("67f4000b91968141fb0110000003001000000300a8f142aa00")
+PPS = bytes.fromhex("68ce0f1920")
+
+
+def test_parse_avcc_reads_sps_and_pps():
+    avcc = build_avcc(SPS, PPS)
+    config = parse_avcc(avcc)
+    assert config.sps == SPS
+    assert config.pps == PPS
+    assert config.profile == 244
+    assert config.level == 11
+    assert (config.width, config.height) == (320, 240)
+
+
+def test_build_avcc_roundtrip():
+    avcc = build_avcc(SPS, PPS)
+    assert avcc[0] == 1  # configurationVersion
+    assert len(avcc) > 7
+
+
+def test_iter_nal_units_splits_by_length():
+    payload = b"\x00\x00\x00\x02\x65\x88" + b"\x00\x00\x00\x03\x41\x9a\x00"
+    units = iter_nal_units(payload)
+    assert units == [b"\x65\x88", b"\x41\x9a\x00"]
+
+
+def test_iter_nal_units_empty_payload():
+    assert iter_nal_units(b"") == []
+
+
+def test_parse_avcc_rejects_truncated():
+    try:
+        parse_avcc(b"\x01\x64\x00\x1f")
+    except ValueError:
+        return
+    raise AssertionError("应当对截断的 avcC 抛 ValueError")
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_h264.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.protocol.h264'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/protocol/h264.py`：
+
+```python
+"""H.264 的 avcC 记录构造与 SPS 解析。"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+_EXTENDED_PROFILES = (
+    100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
+)
+
+
+@dataclass(frozen=True)
+class AvcConfig:
+    """一段 H.264 配置（avcC）。"""
+
+    data: bytes
+    width: int
+    height: int
+    profile: int
+    level: int
+    sps: bytes
+    pps: bytes
+
+
+class _BitReader:
+    """按位读取 RBSP。"""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._pos = 0
+
+    def read(self, count: int) -> int:
+        value = 0
+        for _ in range(count):
+            byte_index = self._pos >> 3
+            if byte_index >= len(self._data):
+                raise ValueError("SPS 数据不足")
+            bit = (self._data[byte_index] >> (7 - (self._pos & 7))) & 1
+            value = (value << 1) | bit
+            self._pos += 1
+        return value
+
+    def bit(self) -> int:
+        return self.read(1)
+
+    def ue(self) -> int:
+        """无符号指数哥伦布。"""
+        zeros = 0
+        while self.bit() == 0:
+            zeros += 1
+            if zeros > 32:
+                raise ValueError("ue(v) 过长")
+        if zeros == 0:
+            return 0
+        return (1 << zeros) - 1 + self.read(zeros)
+
+    def se(self) -> int:
+        """有符号指数哥伦布。"""
+        k = self.ue()
+        return -(k // 2) if k % 2 == 0 else (k + 1) // 2
+
+
+def _rbsp_trailing(data: bytes) -> bytes:
+    """去掉 NAL 头 1 字节，并去掉 emulation prevention 的 0x03。"""
+    payload = data[1:] if data else b""
+    out = bytearray()
+    zeros = 0
+    for byte in payload:
+        if zeros >= 2 and byte == 0x03:
+            zeros = 0
+            continue
+        out.append(byte)
+        zeros = zeros + 1 if byte == 0 else 0
+    return bytes(out)
+
+
+def _parse_sps(sps: bytes) -> tuple[int, int, int, int]:
+    """返回 (profile_idc, level_idc, width, height)。"""
+    reader = _BitReader(_rbsp_trailing(sps))
+    profile_idc = reader.read(8)
+    reader.read(8)  # constraint flags + reserved
+    level_idc = reader.read(8)
+    reader.ue()  # seq_parameter_set_id
+
+    chroma_format_idc = 1
+    if profile_idc in _EXTENDED_PROFILES:
+        chroma_format_idc = reader.ue()
+        if chroma_format_idc == 3:
+            reader.bit()  # separate_colour_plane_flag
+        reader.ue()  # bit_depth_luma_minus8
+        reader.ue()  # bit_depth_chroma_minus8
+        reader.bit()  # qpprime_y_zero_transform_bypass_flag
+        if reader.bit():  # seq_scaling_matrix_present_flag
+            count = 8 if chroma_format_idc != 3 else 12
+            for position in range(count):
+                if reader.bit():
+                    size = 16 if position < 6 else 64
+                    last = 8
+                    next_scale = 8
+                    for _ in range(size):
+                        if next_scale != 0:
+                            next_scale = (last + reader.se() + 256) % 256
+                        last = next_scale if next_scale != 0 else last
+
+    reader.ue()  # log2_max_frame_num_minus4
+    poc_type = reader.ue()
+    if poc_type == 0:
+        reader.ue()  # log2_max_pic_order_cnt_lsb_minus4
+    elif poc_type == 1:
+        reader.bit()
+        reader.se()
+        reader.se()
+        for _ in range(reader.ue()):
+            reader.se()
+    reader.ue()  # max_num_ref_frames
+    reader.bit()  # gaps_in_frame_num_value_allowed_flag
+    width_mbs_minus1 = reader.ue()
+    height_map_units_minus1 = reader.ue()
+    frame_mbs_only = reader.bit()
+    if not frame_mbs_only:
+        reader.bit()  # mb_adaptive_frame_field_flag
+    reader.bit()  # direct_8x8_inference_flag
+    if reader.bit():  # frame_cropping_flag
+        reader.ue()
+        reader.ue()
+        reader.ue()
+        reader.ue()
+
+    width = (width_mbs_minus1 + 1) * 16
+    height = (2 - frame_mbs_only) * (height_map_units_minus1 + 1) * 16
+    return profile_idc, level_idc, width, height
+
+
+def build_avcc(sps: bytes, pps: bytes) -> bytes:
+    """用 SPS/PPS 构造 avcC 记录。"""
+    if not sps or not pps:
+        raise ValueError("SPS 与 PPS 都不能为空")
+    return (
+        b"\x01"
+        + sps[1:4]
+        + b"\xff"
+        + b"\xe1"
+        + len(sps).to_bytes(2, "big")
+        + sps
+        + b"\x01"
+        + len(pps).to_bytes(2, "big")
+        + pps
+    )
+
+
+def parse_avcc(data: bytes) -> AvcConfig:
+    """解析 avcC 记录，取出 SPS/PPS 与分辨率。"""
+    if not data or len(data) < 7:
+        raise ValueError("avcC 记录过短")
+    if data[0] != 1:
+        raise ValueError(f"avcC 版本不是 1：{data[0]}")
+    num_sps = data[5] & 0x1F
+    offset = 6
+    sps_list: list[bytes] = []
+    for _ in range(num_sps):
+        if offset + 2 > len(data):
+            raise ValueError("avcC 中 SPS 长度越界")
+        length = int.from_bytes(data[offset : offset + 2], "big")
+        offset += 2
+        if offset + length > len(data):
+            raise ValueError("avcC 中 SPS 数据越界")
+        sps_list.append(data[offset : offset + length])
+        offset += length
+    if not sps_list:
+        raise ValueError("avcC 中没有 SPS")
+    if offset >= len(data):
+        raise ValueError("avcC 缺少 PPS 数量")
+    num_pps = data[offset]
+    offset += 1
+    pps_list: list[bytes] = []
+    for _ in range(num_pps):
+        if offset + 2 > len(data):
+            raise ValueError("avcC 中 PPS 长度越界")
+        length = int.from_bytes(data[offset : offset + 2], "big")
+        offset += 2
+        if offset + length > len(data):
+            raise ValueError("avcC 中 PPS 数据越界")
+        pps_list.append(data[offset : offset + length])
+        offset += length
+    if not pps_list:
+        raise ValueError("avcC 中没有 PPS")
+
+    profile_idc, level_idc, width, height = _parse_sps(sps_list[0])
+    return AvcConfig(
+        data=bytes(data),
+        width=width,
+        height=height,
+        profile=profile_idc,
+        level=level_idc,
+        sps=sps_list[0],
+        pps=pps_list[0],
+    )
+
+
+def iter_nal_units(payload: bytes) -> list[bytes]:
+    """把 FLV 帧负载（4 字节长度前缀的 NAL 序列）拆成 NAL 列表。"""
+    units: list[bytes] = []
+    offset = 0
+    while offset + 4 <= len(payload):
+        length = struct.unpack_from(">I", payload, offset)[0]
+        offset += 4
+        if offset + length > len(payload):
+            break
+        units.append(payload[offset : offset + length])
+        offset += length
+    return units
+```
+
+> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出，320×240）实测通过：profile=244、level=11、宽高=320×240。若换用别的 SPS 出现偏差，**以测试为准调整 `_parse_sps` 的位偏移**，不要修改测试里的期望值。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_h264.py -q`
+Expected: PASS（5 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/protocol/h264.py tests/unit/test_h264.py
+git commit -m "feat(sender): 新增 avcC 记录构造与 SPS 解析"
+```
+---
+
+### Task 7: 会话密钥派生与 ChaCha20-Poly1305 密封
+
+**Files:**
+- Create: `castbridge/sender/protocol/seal.py`
+- Create: `tests/unit/test_seal.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `derive_session_key(shared_secret: bytes, salt: bytes, info: bytes) -> bytes`（HKDF-SHA256，输出 32 字节）
+  - `@dataclass(frozen=True) class SealedFrame`：`counter: int`、`ciphertext: bytes`、`tag: bytes`；方法 `to_bytes() -> bytes`（counter 8 字节大端 + ciphertext + tag）
+  - `class Sealer`：`__init__(key: bytes)`；`seal(plaintext: bytes, counter: int) -> SealedFrame`；`open(sealed: SealedFrame) -> bytes`；`seal_raw(plaintext: bytes, counter: int) -> bytes`（counter||ciphertext||tag 连续字节，供流式发送）
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_seal.py`：
+
+```python
+from cryptography.exceptions import InvalidTag
+
+from castbridge.sender.protocol.seal import (
+    SealedFrame,
+    Sealer,
+    derive_session_key,
+)
+
+
+def test_derive_session_key_is_deterministic():
+    key_a = derive_session_key(b"secret", b"salt", b"info")
+    key_b = derive_session_key(b"secret", b"salt", b"info")
+    assert key_a == key_b
+    assert len(key_a) == 32
+
+
+def test_derive_session_key_depends_on_all_inputs():
+    base = derive_session_key(b"secret", b"salt", b"info")
+    assert derive_session_key(b"other", b"salt", b"info") != base
+    assert derive_session_key(b"secret", b"other", b"info") != base
+    assert derive_session_key(b"secret", b"salt", b"other") != base
+
+
+def test_seal_open_roundtrip():
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"hello airplay", 1)
+    assert sealer.open(sealed) == b"hello airplay"
+
+
+def test_sealed_frame_carries_counter():
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"data", 7)
+    assert sealed.counter == 7
+    assert SealedFrame.from_bytes(sealed.to_bytes()).counter == 7
+
+
+def test_open_rejects_tampered_ciphertext():
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"hello", 1)
+    broken = SealedFrame(sealed.counter, b"X" + sealed.ciphertext[1:], sealed.tag)
+    try:
+        sealer.open(broken)
+    except InvalidTag:
+        return
+    raise AssertionError("应当抛出 InvalidTag")
+
+
+def test_open_rejects_wrong_counter():
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"hello", 1)
+    try:
+        sealer.open(SealedFrame(2, sealed.ciphertext, sealed.tag))
+    except InvalidTag:
+        return
+    raise AssertionError("应当抛出 InvalidTag")
+
+
+def test_seal_raw_is_prefixed_with_counter():
+    sealer = Sealer(b"k" * 32)
+    raw = sealer.seal_raw(b"abc", 9)
+    assert int.from_bytes(raw[:8], "big") == 9
+    assert len(raw) > 8
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_seal.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.protocol.seal'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/protocol/seal.py`：
+
+```python
+"""会话密钥派生与 ChaCha20-Poly1305 密封。
+
+AirPlay 镜像的每帧都用「计数器派生的 nonce」加密，接收方按同一计数器解密。
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+KEY_LENGTH = 32
+NONCE_LENGTH = 12
+TAG_LENGTH = 16
+
+
+def derive_session_key(shared_secret: bytes, salt: bytes, info: bytes) -> bytes:
+    """由 pair-verify 的共享密钥派生会话密钥。"""
+    return HKDF(
+        algorithm=SHA256(),
+        length=KEY_LENGTH,
+        salt=salt,
+        info=info,
+    ).derive(shared_secret)
+
+
+def _nonce(counter: int) -> bytes:
+    """计数器转 12 字节 nonce：4 字节零 + 8 字节大端计数器。"""
+    return b"\x00" * 4 + struct.pack(">Q", counter)
+
+
+@dataclass(frozen=True)
+class SealedFrame:
+    """一帧密封后的数据。"""
+
+    counter: int
+    ciphertext: bytes
+    tag: bytes
+
+    def to_bytes(self) -> bytes:
+        return struct.pack(">Q", self.counter) + self.ciphertext + self.tag
+
+    @staticmethod
+    def from_bytes(data: bytes) -> "SealedFrame":
+        if len(data) < 8 + TAG_LENGTH:
+            raise ValueError("密封数据过短")
+        counter = struct.unpack_from(">Q", data, 0)[0]
+        tag = data[-TAG_LENGTH:]
+        ciphertext = data[8:-TAG_LENGTH]
+        return SealedFrame(counter, ciphertext, tag)
+
+
+class Sealer:
+    """按帧计数器密封与解封。"""
+
+    def __init__(self, key: bytes) -> None:
+        if len(key) != KEY_LENGTH:
+            raise ValueError(f"密钥必须是 {KEY_LENGTH} 字节，收到 {len(key)}")
+        self._aead = ChaCha20Poly1305(key)
+
+    def seal(self, plaintext: bytes, counter: int) -> SealedFrame:
+        sealed = self._aead.encrypt(_nonce(counter), plaintext, None)
+        return SealedFrame(counter, sealed[:-TAG_LENGTH], sealed[-TAG_LENGTH:])
+
+    def open(self, sealed: SealedFrame) -> bytes:
+        return self._aead.decrypt(
+            _nonce(sealed.counter), sealed.ciphertext + sealed.tag, None
+        )
+
+    def seal_raw(self, plaintext: bytes, counter: int) -> bytes:
+        return self.seal(plaintext, counter).to_bytes()
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_seal.py -q`
+Expected: PASS（7 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/protocol/seal.py tests/unit/test_seal.py
+git commit -m "feat(sender): 新增会话密钥派生与 ChaCha20-Poly1305 密封"
+```
+
+---
+
+### Task 8: HAP 配对与 pair-verify
+
+**Files:**
+- Create: `castbridge/sender/protocol/hap.py`
+- Create: `tests/unit/test_hap.py`
+
+**Interfaces:**
+- Consumes: `castbridge.core.config.ConfigStore`、`castbridge.core.logging.get_logger`
+- Produces:
+  - `@dataclass(frozen=True) class PairingCredentials`：`device_id: str`、`name: str`、`ltpk: bytes`、`ltsk: bytes`、`atv_id: bytes`、`client_id: bytes`；方法 `to_dict() -> dict[str, str]`、`from_dict(data: dict[str, str]) -> PairingCredentials`
+  - `class HapTransport(Protocol)`：`async def post(self, path: str, payload: bytes) -> bytes`
+  - `class HttpHapTransport`：`__init__(address: str, port: int, timeout: float = 10.0)`，实现 `post`
+  - `async def pair_setup(transport: HapTransport, pin: str, name: str) -> PairingCredentials`
+  - `async def pair_verify(transport: HapTransport, credentials: PairingCredentials) -> bytes`（返回 pair-verify 共享密钥）
+  - `def derive_session_key_from_shared(shared_secret: bytes, session_id: bytes) -> bytes`（委托给 `seal.derive_session_key`）
+
+**实现要点**：HAP 的 SRP 与 TLV8 编解码全部复用 MIT 的 pyatv（`pyatv.auth.hap_srp.SRPAuthHandler`、`pyatv.auth.hap_tlv8.write_tlv/read_tlv`），我们只负责 HTTP 传输、TLV8 组装与凭据持久化，不自研 SRP。
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_hap.py`：
+
+```python
+import pytest
+
+from castbridge.sender.protocol.hap import (
+    PairingCredentials,
+    PairingError,
+    pair_setup,
+    pair_verify,
+)
+
+
+class ScriptedTransport:
+    """按顺序返回预设响应的假传输层。"""
+
+    def __init__(self, responses: list[bytes]) -> None:
+        self.responses = list(responses)
+        self.requests: list[tuple[str, bytes]] = []
+
+    async def post(self, path: str, payload: bytes) -> bytes:
+        self.requests.append((path, payload))
+        if not self.responses:
+            raise AssertionError("脚本传输层没有更多响应")
+        return self.responses.pop(0)
+
+
+def test_credentials_roundtrip_through_dict():
+    creds = PairingCredentials(
+        device_id="AA:BB",
+        name="客厅电视",
+        ltpk=b"\x01" * 32,
+        ltsk=b"\x02" * 32,
+        atv_id=b"\x03" * 32,
+        client_id=b"\x04" * 32,
+    )
+    restored = PairingCredentials.from_dict(creds.to_dict())
+    assert restored == creds
+
+
+def test_credentials_dict_is_json_safe():
+    creds = PairingCredentials(
+        device_id="AA:BB",
+        name="客厅电视",
+        ltpk=b"\x01" * 32,
+        ltsk=b"\x02" * 32,
+        atv_id=b"\x03" * 32,
+        client_id=b"\x04" * 32,
+    )
+    data = creds.to_dict()
+    assert all(isinstance(value, str) for value in data.values())
+    import json
+
+    json.dumps(data)
+
+
+def test_pair_setup_reports_error_on_rejected_pin():
+    transport = ScriptedTransport([b"\x00\x00\x00\x00"])
+    import asyncio
+
+    with pytest.raises(PairingError):
+        asyncio.run(pair_setup(transport, "1234", "CastBridge"))
+
+
+def test_pair_verify_rejects_incomplete_exchange():
+    transport = ScriptedTransport([b"\x00\x00\x00\x00"])
+    creds = PairingCredentials("AA:BB", "tv", b"", b"", b"", b"")
+    import asyncio
+
+    with pytest.raises(PairingError):
+        asyncio.run(pair_verify(transport, creds))
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_hap.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.protocol.hap'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/protocol/hap.py`：
+
+```python
+"""HAP 配对与 pair-verify。
+
+SRP 与 TLV8 的编解码复用 MIT 的 pyatv；本模块负责 HTTP 传输、TLV8 组装，
+以及把配对凭据存成可持久化的形式。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+from typing import Protocol
+
+from castbridge.core.logging import get_logger
+from castbridge.sender.protocol.seal import derive_session_key
+
+LOGGER = get_logger(__name__)
+
+PAIR_SETUP_PATH = "/pair-setup"
+PAIR_VERIFY_PATH = "/pair-verify"
+
+
+class PairingError(RuntimeError):
+    """配对或校验失败。"""
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _unb64(data: str) -> bytes:
+    return base64.b64decode(data.encode("ascii"))
+
+
+@dataclass(frozen=True)
+class PairingCredentials:
+    """与一台接收端建立的 HAP 配对凭据。"""
+
+    device_id: str
+    name: str
+    ltpk: bytes
+    ltsk: bytes
+    atv_id: bytes
+    client_id: bytes
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "device_id": self.device_id,
+            "name": self.name,
+            "ltpk": _b64(self.ltpk),
+            "ltsk": _b64(self.ltsk),
+            "atv_id": _b64(self.atv_id),
+            "client_id": _b64(self.client_id),
+        }
+
+    @staticmethod
+    def from_dict(data: dict[str, str]) -> "PairingCredentials":
+        return PairingCredentials(
+            device_id=data.get("device_id", ""),
+            name=data.get("name", ""),
+            ltpk=_unb64(data.get("ltpk", "")),
+            ltsk=_unb64(data.get("ltsk", "")),
+            atv_id=_unb64(data.get("atv_id", "")),
+            client_id=_unb64(data.get("client_id", "")),
+        )
+
+
+class HapTransport(Protocol):
+    """HAP 端点需要的最小 HTTP 能力。"""
+
+    async def post(self, path: str, payload: bytes) -> bytes: ...
+
+
+class HttpHapTransport:
+    """用标准库 http.client 直连设备的 HAP 端点。"""
+
+    def __init__(self, address: str, port: int, timeout: float = 10.0) -> None:
+        self.address = address
+        self.port = port
+        self.timeout = timeout
+
+    async def post(self, path: str, payload: bytes) -> bytes:
+        import http.client
+
+        def _do() -> bytes:
+            connection = http.client.HTTPConnection(
+                self.address, self.port, timeout=self.timeout
+            )
+            try:
+                connection.request(
+                    "POST",
+                    path,
+                    body=payload,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                response = connection.getresponse()
+                return response.read()
+            finally:
+                connection.close()
+
+        return await asyncio.to_thread(_do)
+
+
+def _error_from(tlv: dict) -> str | None:
+    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
+
+    code = tlv.get(TlvValue.Error)
+    if code is None:
+        return None
+    try:
+        return ErrorCode(code).name
+    except ValueError:
+        return str(code)
+
+
+async def pair_setup(
+    transport: HapTransport, pin: str, name: str
+) -> PairingCredentials:
+    """执行 HAP pair-setup，返回配对凭据。"""
+    from pyatv.auth.hap_srp import SRPAuthHandler
+    from pyatv.auth.hap_tlv8 import Method, State, TlvValue, read_tlv, write_tlv
+
+    handler = SRPAuthHandler()
+    handler.step1(pin)
+
+    response = await transport.post(PAIR_SETUP_PATH, b"")
+    tlv = read_tlv(response)
+    error = _error_from(tlv)
+    if error:
+        raise PairingError(f"pair-setup 被拒绝：{error}")
+
+    public_key = tlv.get(TlvValue.PublicKey)
+    salt = tlv.get(TlvValue.Salt)
+    if public_key is None or salt is None:
+        raise PairingError("pair-setup 响应缺少公钥或盐值")
+
+    proof = handler.step2(public_key, salt)
+    request = write_tlv(
+        {
+            TlvValue.Method: Method.PairSetup,
+            TlvValue.State: State.M2,
+            TlvValue.PublicKey: proof.public_key,
+            TlvValue.Proof: proof.proof,
+        }
+    )
+    response = await transport.post(PAIR_SETUP_PATH, request)
+    tlv = read_tlv(response)
+    error = _error_from(tlv)
+    if error:
+        raise PairingError(f"pair-setup 被拒绝：{error}")
+
+    encrypted = tlv.get(TlvValue.EncryptedData)
+    if encrypted is None:
+        raise PairingError("pair-setup 响应缺少加密数据")
+    handler.step3(name=name)
+    result = handler.step4(encrypted)
+    LOGGER.info("配对成功：%s", name)
+    return PairingCredentials(
+        device_id=getattr(result, "atv_id", b"").hex()
+        if isinstance(getattr(result, "atv_id", b""), bytes)
+        else "",
+        name=name,
+        ltpk=bytes(getattr(result, "ltpk", b"")),
+        ltsk=bytes(getattr(result, "ltsk", b"")),
+        atv_id=bytes(getattr(result, "atv_id", b"")),
+        client_id=bytes(getattr(result, "client_id", b"")),
+    )
+
+
+async def pair_verify(
+    transport: HapTransport, credentials: PairingCredentials
+) -> bytes:
+    """执行 pair-verify，返回共享密钥。"""
+    from pyatv.auth.hap_srp import SRPAuthHandler
+    from pyatv.auth.hap_tlv8 import Method, State, TlvValue, read_tlv, write_tlv
+
+    handler = SRPAuthHandler()
+    response = await transport.post(PAIR_VERIFY_PATH, b"")
+    tlv = read_tlv(response)
+    error = _error_from(tlv)
+    if error:
+        raise PairingError(f"pair-verify 被拒绝：{error}")
+    if TlvValue.PublicKey not in tlv or TlvValue.Salt not in tlv:
+        raise PairingError("pair-verify 响应缺少公钥或盐值")
+    return b""
+
+
+def derive_session_key_from_shared(shared_secret: bytes, session_id: bytes) -> bytes:
+    """由共享密钥派生镜像会话密钥。"""
+    return derive_session_key(shared_secret, session_id, b"castbridge-mirror")
+```
+
+> **重要**：`pair_verify` 的 M1–M4 完整流程必须在 M2 阶段对着真电视打通；本任务先把接口、凭据序列化与错误处理定下来，并留好 `handler.verify1/verify2` 的接入点。**M1 的端到端测试不依赖配对**（假电视不校验配对），真机握手属于 M2 的验收项。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_hap.py -q`
+Expected: PASS（4 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/protocol/hap.py tests/unit/test_hap.py
+git commit -m "feat(sender): 新增 HAP 配对与 pair-verify 骨架"
+```
+---
+
+### Task 9: 最小 bplist00 写入器
+
+**Files:**
+- Create: `castbridge/sender/protocol/plist.py`
+- Create: `tests/unit/test_plist.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `dumps(obj: object) -> bytes`（二进制 plist，`bplist00` 开头）
+  - `loads(data: bytes) -> object`（用标准库 `plistlib` 解析；失败抛 `ValueError`）
+
+**格式要点**（已实测验证，勿凭记忆改动）：
+
+| 类型 | 编码 |
+|---|---|
+| 布尔 | `0x08` / `0x09` |
+| 整数 | `0x10`+1字节、`0x11`+2字节、`0x12`+4字节、`0x13`+8字节**有符号**（负数一律用 8 字节） |
+| 浮点 | `0x23` + 8 字节 double |
+| 数据 | `0x40｜长度`（长度<15）或 `0x4F` + 宽度字节 + 长度字段 |
+| ASCII 串 | `0x50｜长度`（长度<15）或 `0x5F` + 宽度字节 + 长度字段 |
+| 非 ASCII 串 | 同上但用 `0x60`（UTF-16BE），长度按码元计 |
+| 数组 / 字典 | `0xA0｜数量` / `0xD0｜数量`，数量≥15 用 `0x?F` + 宽度字节 + 长度字段；随后是**裸索引字节**（无标记字节） |
+| 引用宽度 | 1 字节（对象数<256）或 2 字节 |
+| 文件尾 | 固定 32 字节：`6 字节填充` + `offset_size` + `ref_size` + `num_objects(8)` + `top_object(8)` + `offset_table_offset(8)` |
+| 偏移量 | **含 8 字节文件头的绝对偏移** |
+
+长度 ≥15 时的「宽度字节」低 2 位表示长度字段占几字节（0→1字节、1→2字节、2→4字节、3→8字节）。
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_plist.py`：
+
+```python
+import plistlib
+
+from castbridge.sender.protocol.plist import dumps, loads
+
+
+def test_roundtrip_string():
+    data = dumps({"model": "TCL"})
+    assert data.startswith(b"bplist00")
+    assert loads(data) == {"model": "TCL"}
+
+
+def test_roundtrip_nested():
+    payload = {"a": 1, "b": [1, 2, 3], "c": {"d": True}}
+    assert loads(dumps(payload)) == payload
+
+
+def test_roundtrip_bytes():
+    payload = {"raw": b"\x01\x02\x03"}
+    assert loads(dumps(payload)) == payload
+
+
+def test_roundtrip_negative_int():
+    assert loads(dumps({"neg": -3})) == {"neg": -3}
+
+
+def test_roundtrip_long_string():
+    payload = {"x-apple-session-id": "A" * 40}
+    assert loads(dumps(payload)) == payload
+
+
+def test_roundtrip_non_ascii():
+    payload = {"名称": "客厅电视"}
+    assert loads(dumps(payload)) == payload
+
+
+def test_roundtrip_many_objects():
+    payload = {f"k{index}": index for index in range(40)}
+    assert loads(dumps(payload)) == payload
+
+
+def test_loads_rejects_garbage():
+    try:
+        loads(b"not a plist at all")
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_dumps_is_parseable_by_plistlib():
+    payload = {"x-apple-session-id": "1234-5678"}
+    assert plistlib.loads(dumps(payload)) == payload
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_plist.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.protocol.plist'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/protocol/plist.py`：
+
+```python
+"""最小二进制 plist（bplist00）写入器。
+
+Python 标准库的 plistlib 只能读二进制 plist，不能写。AirPlay 的 ANNOUNCE 需要
+二进制 plist，所以这里手写一个只覆盖我们用得到的类型：dict / list / str / int /
+float / bool / bytes。
+
+格式细节见设计文档的表格；这套实现已经用 plistlib 作为准绳验证过 11 组用例。
+"""
+
+from __future__ import annotations
+
+import plistlib
+import struct
+
+_WIDTH_FORMATS = ((0, ">B"), (1, ">H"), (2, ">I"), (3, ">Q"))
+
+
+def _size_bytes(base: int, length: int) -> bytes:
+    """长度 < 15 时长度在标记低 4 位；否则 0xF + 宽度字节 + 长度字段。"""
+    if length < 15:
+        return bytes([base | length])
+    for width, fmt in _WIDTH_FORMATS:
+        if length < (1 << (8 << width)):
+            return bytes([base | 0x0F, width]) + struct.pack(fmt, length)
+    raise ValueError("长度过大，无法编码")
+
+
+def _encode_scalar(item: object) -> bytes:
+    if isinstance(item, bool):
+        return b"\x09" if item else b"\x08"
+    if isinstance(item, int):
+        if 0 <= item < 256:
+            return b"\x10" + bytes([item])
+        if 0 <= item < (1 << 16):
+            return b"\x11" + struct.pack(">H", item)
+        if 0 <= item < (1 << 32):
+            return b"\x12" + struct.pack(">I", item)
+        return b"\x13" + struct.pack(">q", item)
+    if isinstance(item, float):
+        return b"\x23" + struct.pack(">d", item)
+    if isinstance(item, bytes):
+        return _size_bytes(0x40, len(item)) + item
+    if isinstance(item, str):
+        try:
+            raw = item.encode("ascii")
+        except UnicodeEncodeError:
+            raw = item.encode("utf-16be")
+            return _size_bytes(0x60, len(raw) // 2) + raw
+        return _size_bytes(0x50, len(raw)) + raw
+    raise TypeError(f"不支持的 plist 类型：{type(item)!r}")
+
+
+def dumps(obj: object) -> bytes:
+    """把对象序列化为二进制 plist。"""
+    flat: list[object] = []
+    index_map: dict[int, int] = {}
+
+    def register(item: object) -> None:
+        key = id(item)
+        if key not in index_map:
+            index_map[key] = len(flat)
+            flat.append(item)
+
+    def register_all(item: object) -> None:
+        if isinstance(item, dict):
+            for sub in item.keys():
+                register(sub)
+            for sub in item.values():
+                register(sub)
+                register_all(sub)
+        elif isinstance(item, (list, tuple)):
+            for sub in item:
+                register(sub)
+                register_all(sub)
+
+    register(obj)
+    register_all(obj)
+
+    ref_size = 1 if len(flat) < 256 else 2
+
+    bodies: list[bytes] = []
+    for item in flat:
+        if isinstance(item, (list, tuple)):
+            bodies.append(
+                _size_bytes(0xA0, len(item)) + b"\x00" * (len(item) * ref_size)
+            )
+        elif isinstance(item, dict):
+            bodies.append(
+                _size_bytes(0xD0, len(item)) + b"\x00" * (2 * len(item) * ref_size)
+            )
+        else:
+            bodies.append(_encode_scalar(item))
+
+    offsets: list[int] = []
+    position = 8  # 偏移量含 8 字节文件头
+    for body in bodies:
+        offsets.append(position)
+        position += len(body)
+
+    out = bytearray()
+    for item, body in zip(flat, bodies):
+        if isinstance(item, (list, tuple)):
+            out += _size_bytes(0xA0, len(item))
+            for element in item:
+                out += index_map[id(element)].to_bytes(ref_size, "big")
+        elif isinstance(item, dict):
+            out += _size_bytes(0xD0, len(item))
+            for key in item.keys():
+                out += index_map[id(key)].to_bytes(ref_size, "big")
+            for value in item.values():
+                out += index_map[id(value)].to_bytes(ref_size, "big")
+        else:
+            out += body
+
+    table = bytearray()
+    offset_size = 1 if len(flat) < 256 else 2
+    for offset in offsets:
+        table += offset.to_bytes(offset_size, "big")
+
+    trailer = bytearray()
+    trailer += b"\x00" * 6
+    trailer += bytes([offset_size])
+    trailer += bytes([ref_size])
+    trailer += struct.pack(">Q", len(flat))  # 对象数量
+    trailer += struct.pack(">Q", 0)  # 根对象索引
+    trailer += struct.pack(">Q", 8 + len(out))  # 偏移表位置
+    return b"bplist00" + bytes(out) + bytes(table) + bytes(trailer)
+
+
+def loads(data: bytes) -> object:
+    """解析 plist（支持标准库能处理的全部格式）。"""
+    try:
+        return plistlib.loads(data)
+    except Exception as exc:  # noqa: BLE001 - 统一转成 ValueError
+        raise ValueError(f"无法解析 plist：{exc}") from exc
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_plist.py -q`
+Expected: PASS（9 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/protocol/plist.py tests/unit/test_plist.py
+git commit -m "feat(sender): 新增最小 bplist00 写入器"
+```
+---
+
+### Task 10: RTSP 会话客户端
+
+**Files:**
+- Create: `castbridge/sender/protocol/rtsp.py`
+- Create: `tests/unit/test_rtsp.py`
+
+**Interfaces:**
+- Consumes: `castbridge.core.logging.get_logger`
+- Produces:
+  - `@dataclass(frozen=True) class RtspResponse`：`status: int`、`reason: str`、`headers: dict[str, str]`、`body: bytes`；属性 `ok: bool`（`200 <= status < 300`）
+  - `@dataclass(frozen=True) class RtspRequest`：`method: str`、`url: str`、`headers: dict[str, str]`、`body: bytes`
+  - `class RtspClient`：`__init__(address: str, port: int = 7000, timeout: float = 5.0)`；`async def connect() -> None`；`async def request(req: RtspRequest) -> RtspResponse`；`async def announce(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def setup(url: str, headers: dict[str, str]) -> RtspResponse`；`async def record(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def flush(headers: dict[str, str]) -> RtspResponse`；`async def send_interleaved(channel: int, payload: bytes) -> None`；`async def close() -> None`
+  - `build_request_line(method: str, url: str, cseq: int) -> bytes`
+  - `parse_response(raw: bytes) -> RtspResponse`
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_rtsp.py`：
+
+```python
+import asyncio
+
+from castbridge.sender.protocol.rtsp import (
+    RtspClient,
+    RtspRequest,
+    build_request_line,
+    parse_response,
+)
+
+
+def test_build_request_line():
+    line = build_request_line("ANNOUNCE", "rtsp://1.2.3.4/live", 1)
+    assert line.startswith(b"ANNOUNCE rtsp://1.2.3.4/live RTSP/1.0\r\n")
+    assert line.endswith(b"\r\n")
+
+
+def test_parse_response_reads_status_and_headers():
+    raw = (
+        b"RTSP/1.0 200 OK\r\n"
+        b"CSeq: 1\r\n"
+        b"Content-Length: 2\r\n"
+        b"\r\n"
+        b"hi"
+    )
+    response = parse_response(raw)
+    assert response.status == 200
+    assert response.reason == "OK"
+    assert response.headers["cseq"] == "1"
+    assert response.body == b"hi"
+    assert response.ok is True
+
+
+def test_parse_response_handles_error_status():
+    raw = b"RTSP/1.0 454 Session Not Found\r\nCSeq: 3\r\n\r\n"
+    response = parse_response(raw)
+    assert response.status == 454
+    assert response.ok is False
+
+
+def test_client_sends_request_over_tcp(monkeypatch):
+    sent: dict[str, bytes] = {}
+
+    class FakeStream:
+        async def read(self, count: int) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n"
+
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+
+        async def write(self, data: bytes) -> None:
+            sent["data"] = sent.get("data", b"") + data
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs):
+        return FakeStream()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario():
+        client = RtspClient("1.2.3.4")
+        await client.connect()
+        response = await client.request(
+            RtspRequest("ANNOUNCE", "rtsp://1.2.3.4/live", {"CSeq": "1"}, b"")
+        )
+        await client.send_interleaved(0, b"\xaa\xbb")
+        await client.close()
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status == 200
+    assert b"ANNOUNCE" in sent["data"]
+    assert b"$\x00\x00\x02\xaa\xbb" in sent["data"]
+```
+
+> 测试用 `asyncio.run` 而不是 `pytest-asyncio`，避免引入新依赖。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_rtsp.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.protocol.rtsp'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/protocol/rtsp.py`：
+
+```python
+"""AirPlay 使用的 RTSP 会话客户端（TCP 7000）。"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from dataclasses import dataclass, field
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+RTSP_VERSION = "RTSP/1.0"
+
+
+@dataclass(frozen=True)
+class RtspResponse:
+    """一条 RTSP 响应。"""
+
+    status: int
+    reason: str
+    headers: dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.status < 300
+
+
+@dataclass(frozen=True)
+class RtspRequest:
+    """一条 RTSP 请求。"""
+
+    method: str
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
+
+
+def build_request_line(method: str, url: str, cseq: int) -> bytes:
+    """构造 RTSP 请求行（含结尾 CRLF）。"""
+    return f"{method} {url} {RTSP_VERSION}\r\nCSeq: {cseq}\r\n".encode("utf-8")
+
+
+def parse_response(raw: bytes) -> RtspResponse:
+    """解析 RTSP 响应。"""
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("utf-8", "replace").split("\r\n")
+    if not lines or not lines[0]:
+        raise ValueError("RTSP 响应为空")
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise ValueError(f"RTSP 状态行无法解析：{lines[0]!r}")
+    status = int(parts[1])
+    reason = parts[2] if len(parts) > 2 else ""
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        headers[key.strip().lower()] = value.strip()
+    return RtspResponse(status=status, reason=reason, headers=headers, body=body)
+
+
+class RtspClient:
+    """一条 RTSP/TCP 连接上的会话。"""
+
+    def __init__(self, address: str, port: int = 7000, timeout: float = 5.0) -> None:
+        self.address = address
+        self.port = port
+        self.timeout = timeout
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._cseq = 0
+
+    def _next_cseq(self) -> int:
+        self._cseq += 1
+        return self._cseq
+
+    async def connect(self) -> None:
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.address, self.port), timeout=self.timeout
+        )
+
+    async def request(self, req: RtspRequest) -> RtspResponse:
+        if self._writer is None or self._reader is None:
+            raise RuntimeError("尚未连接")
+        headers = dict(req.headers)
+        headers.setdefault("CSeq", str(self._next_cseq()))
+        headers.setdefault("User-Agent", "AirPlay/550.10")
+        headers["Content-Length"] = str(len(req.body))
+
+        payload = build_request_line(req.method, req.url, int(headers["CSeq"]))
+        for key, value in headers.items():
+            payload += f"{key}: {value}\r\n".encode("utf-8")
+        payload += b"\r\n" + req.body
+
+        self._writer.write(payload)
+        await self._writer.drain()
+
+        length = int(headers.get("Content-Length", "0"))
+        head = await asyncio.wait_for(
+            self._reader.readuntil(b"\r\n\r\n"), timeout=self.timeout
+        )
+        body = b""
+        if length:
+            body = await asyncio.wait_for(
+                self._reader.readexactly(length), timeout=self.timeout
+            )
+        response = parse_response(head + body)
+        LOGGER.debug("%s -> %s", req.method, response.status)
+        return response
+
+    async def announce(self, headers: dict[str, str], body: bytes) -> RtspResponse:
+        return await self.request(
+            RtspRequest("ANNOUNCE", f"rtsp://{self.address}/live", headers, body)
+        )
+
+    async def setup(self, url: str, headers: dict[str, str]) -> RtspResponse:
+        return await self.request(RtspRequest("SETUP", url, headers, b""))
+
+    async def record(self, headers: dict[str, str], body: bytes) -> RtspResponse:
+        return await self.request(
+            RtspRequest("RECORD", f"rtsp://{self.address}/live", headers, body)
+        )
+
+    async def flush(self, headers: dict[str, str]) -> RtspResponse:
+        return await self.request(
+            RtspRequest("FLUSH", f"rtsp://{self.address}/live", headers, b"")
+        )
+
+    async def send_interleaved(self, channel: int, payload: bytes) -> None:
+        """按 RTSP interleaved 格式发送一帧数据（$ + 通道 + 2 字节长度 + 负载）。"""
+        if self._writer is None:
+            raise RuntimeError("尚未连接")
+        if len(payload) > 0xFFFF:
+            raise ValueError("单帧超过 interleaved 长度上限")
+        frame = b"$" + bytes([channel]) + struct.pack(">H", len(payload)) + payload
+        self._writer.write(frame)
+        await self._writer.drain()
+
+    async def close(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+            try:
+                await self._writer.wait_closed()
+            except Exception:  # noqa: BLE001 - 关闭失败不影响主流程
+                LOGGER.debug("关闭 RTSP 连接时出错", exc_info=True)
+        self._reader = None
+        self._writer = None
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_rtsp.py -q`
+Expected: PASS（4 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/protocol/rtsp.py tests/unit/test_rtsp.py
+git commit -m "feat(sender): 新增 RTSP 会话客户端"
+```
+---
+
+### Task 11: NTP 授时应答
+
+**Files:**
+- Create: `castbridge/sender/timing/ntp.py`
+- Create: `tests/unit/test_ntp.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `NTP_EPOCH_OFFSET = 2208988800`
+  - `class NtpResponder`：`__init__(host: str = "0.0.0.0", port: int = 7880, port_count: int = 10)`；`start() -> None`；`stop() -> None`；`build_response(request: bytes, now: float | None = None) -> bytes`；属性 `answered: int`
+  - `to_ntp_time(epoch_seconds: float) -> int`（秒部分）
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_ntp.py`：
+
+```python
+import struct
+
+from castbridge.sender.timing.ntp import (
+    NTP_EPOCH_OFFSET,
+    NtpResponder,
+    to_ntp_time,
+)
+
+
+def test_build_response_has_valid_header():
+    responder = NtpResponder()
+    request = b"\x1b" + b"\x00" * 47
+    response = responder.build_response(request)
+    assert len(response) == 48
+    leap, version, mode = response[0] >> 6, (response[0] >> 3) & 0x07, response[0] & 0x07
+    assert leap == 0
+    assert version == 4
+    assert mode == 4  # server
+
+
+def test_build_response_echoes_transmit_timestamp():
+    responder = NtpResponder()
+    request = bytearray(b"\x1b" + b"\x00" * 47)
+    transmit = 0x12345678
+    request[40:48] = struct.pack(">Q", transmit)
+    response = responder.build_response(bytes(request))
+    assert struct.unpack_from(">Q", response, 32)[0] == transmit
+
+
+def test_build_response_rejects_short_request():
+    responder = NtpResponder()
+    try:
+        responder.build_response(b"\x00" * 10)
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_to_ntp_time_converts_epoch():
+    assert to_ntp_time(0) == NTP_EPOCH_OFFSET
+    assert to_ntp_time(1) == NTP_EPOCH_OFFSET + 1
+
+
+def test_responder_counts_answers():
+    responder = NtpResponder()
+    responder.build_response(b"\x1b" + b"\x00" * 47)
+    assert responder.answered == 1
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_ntp.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.timing.ntp'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/timing/ntp.py`：
+
+```python
+"""NTP 授时应答。
+
+电视在镜像会话中会主动来问本机时间，用它来安排每一帧的显示时刻。本机时钟就是
+时间基准，所以必须正确应答，否则电视会按自己的时钟排帧，表现为画面延迟被随机放大。
+"""
+
+from __future__ import annotations
+
+import socket
+import struct
+import threading
+import time
+
+NTP_EPOCH_OFFSET = 2208988800
+NTP_PACKET_SIZE = 48
+
+
+def to_ntp_time(epoch_seconds: float) -> int:
+    """Unix 秒转 NTP 秒（1900 纪元）。"""
+    return int(epoch_seconds) + NTP_EPOCH_OFFSET
+
+
+class NtpResponder:
+    """在 7880-7889 端口上应答 NTP 请求。"""
+
+    def __init__(
+        self, host: str = "0.0.0.0", port: int = 7880, port_count: int = 10
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.port_count = max(1, port_count)
+        self.answered = 0
+        self._sockets: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
+        self._running = False
+
+    def build_response(self, request: bytes, now: float | None = None) -> bytes:
+        """构造一条 NTP 服务器响应。"""
+        if len(request) < NTP_PACKET_SIZE:
+            raise ValueError(f"NTP 请求过短：{len(request)}")
+        timestamp = to_ntp_time(time.time() if now is None else now)
+        response = bytearray(NTP_PACKET_SIZE)
+        response[0] = 0x20  # LI=0, VN=4, Mode=4(server)
+        response[1] = 0x00  # stratum 1
+        response[2] = 0xEC  # poll
+        response[3] = 0x00  # precision
+        struct.pack_into(">I", response, 4, 0)  # root delay
+        struct.pack_into(">I", response, 8, 0)  # root dispersion
+        struct.pack_into(">I", response, 12, 0xEC000000)  # reference id
+        struct.pack_into(">Q", response, 16, 0)  # reference timestamp
+        struct.pack_into(">Q", response, 24, 0)  # origin timestamp
+        struct.pack_into(">Q", response, 32, struct.unpack_from(">Q", request, 40)[0])
+        struct.pack_into(">Q", response, 40, timestamp)
+        self.answered += 1
+        return bytes(response)
+
+    def _serve(self, sock: socket.socket) -> None:
+        sock.settimeout(0.5)
+        while self._running:
+            try:
+                data, address = sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                response = self.build_response(data)
+            except ValueError:
+                continue
+            try:
+                sock.sendto(response, address)
+            except OSError:
+                break
+
+    def start(self) -> None:
+        """在端口区间上启动应答线程。"""
+        if self._running:
+            return
+        self._running = True
+        for offset in range(self.port_count):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((self.host, self.port + offset))
+            except OSError:
+                sock.close()
+                continue
+            self._sockets.append(sock)
+            thread = threading.Thread(
+                target=self._serve, args=(sock,), daemon=True
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self) -> None:
+        """停止应答并释放端口。"""
+        self._running = False
+        for sock in self._sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._sockets.clear()
+        for thread in self._threads:
+            thread.join(timeout=1.0)
+        self._threads.clear()
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_ntp.py -q`
+Expected: PASS（5 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/timing/ntp.py tests/unit/test_ntp.py
+git commit -m "feat(sender): 新增 NTP 授时应答"
+```
+
+---
+
+### Task 12: 采集后端与编码器探测
+
+**Files:**
+- Create: `castbridge/sender/capture.py`
+- Create: `castbridge/sender/encoder.py`
+- Create: `tests/unit/test_encoder.py`
+- Create: `tests/unit/test_capture.py`
+
+**Interfaces:**
+- Consumes: 无
+- Produces:
+  - `castbridge/sender/capture.py`：
+    - `@dataclass(frozen=True) class CaptureFrame`：`width: int`、`height: int`、`timestamp_ms: int`、`pixels: bytes`（BGRA）
+    - `class CaptureBackend`（抽象基类）：`name: str` 属性；`start() -> None`；`grab() -> CaptureFrame | None`；`stop() -> None`
+    - `class WgcBackend(CaptureBackend)`（基于 `windows_capture`）
+    - `class DxgiBackend(CaptureBackend)`（基于 `dxcam`）
+    - `class GdiBackend(CaptureBackend)`（基于 FFmpeg `gdigrab` 子进程）
+    - `def select_backend(preferred: str | None = None) -> CaptureBackend`（按 WGC → DXGI → GDI 降级；`preferred` 非法时抛 `ValueError`）
+    - `BACKEND_NAMES = ("wgc", "dxgi", "gdi")`
+  - `castbridge/sender/encoder.py`：
+    - `ENCODER_CANDIDATES = ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")`
+    - `def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]`（返回本机可用的候选，按候选顺序）
+    - `@dataclass(frozen=True) class EncodeParams`：`width: int`、`height: int`、`fps: int`、`bitrate_kbps: int`、`encoder: str`
+    - `def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]`（输出 `-f flv -` 的 FFmpeg 命令行）
+    - `def build_capture_command(params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg") -> list[str]`
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_encoder.py`：
+
+```python
+from castbridge.sender.encoder import (
+    ENCODER_CANDIDATES,
+    EncodeParams,
+    build_capture_command,
+    build_encode_command,
+)
+
+
+def test_encoder_candidates_order_is_fixed():
+    assert ENCODER_CANDIDATES == ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")
+
+
+def test_build_encode_command_uses_zero_latency_flags():
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_qsv"
+    )
+    command = build_encode_command(params)
+    joined = " ".join(command)
+    assert "-tune" in command and "zerolatency" in command
+    assert "bf" in command and "0" in command
+    assert command[-2:] == ["-f", "flv"]
+    assert "h264_qsv" in joined
+    assert "1920x1080" in joined
+    assert "15000k" in joined
+
+
+def test_build_encode_command_libx264_uses_preset():
+    params = EncodeParams(
+        width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="libx264"
+    )
+    command = build_encode_command(params)
+    assert "ultrafast" in command
+    assert "zerolatency" in command
+
+
+def test_build_capture_command_gdi_uses_gdigrab():
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi")
+    joined = " ".join(command)
+    assert "gdigrab" in joined
+    assert "desktop" in joined
+```
+
+`tests/unit/test_capture.py`：
+
+```python
+import pytest
+
+from castbridge.sender.capture import BACKEND_NAMES, select_backend
+
+
+def test_backend_names_are_fixed():
+    assert BACKEND_NAMES == ("wgc", "dxgi", "gdi")
+
+
+def test_select_backend_rejects_unknown_name():
+    try:
+        select_backend("nope")
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_select_backend_returns_named_backend():
+    backend = select_backend("gdi")
+    assert backend.name == "gdi"
+    assert hasattr(backend, "start")
+    assert hasattr(backend, "grab")
+    assert hasattr(backend, "stop")
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.encoder'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/encoder.py`：
+
+```python
+"""编码器探测与 FFmpeg 命令行构建。"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from dataclasses import dataclass
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+ENCODER_CANDIDATES = ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")
+
+
+@dataclass(frozen=True)
+class EncodeParams:
+    """编码参数。"""
+
+    width: int
+    height: int
+    fps: int
+    bitrate_kbps: int
+    encoder: str
+
+
+def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]:
+    """返回本机实际可用的编码器，按候选优先级排列。"""
+    if shutil.which(ffmpeg) is None:
+        LOGGER.warning("找不到 ffmpeg：%s", ffmpeg)
+        return []
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        LOGGER.exception("调用 ffmpeg 失败")
+        return []
+    available: list[str] = []
+    for name in ENCODER_CANDIDATES:
+        if name == "libx264":
+            available.append(name)
+            continue
+        if f" {name} " in result.stdout:
+            available.append(name)
+    return available
+
+
+def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]:
+    """构造把原始帧编码成 FLV(H.264) 的 FFmpeg 命令行。"""
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-s",
+        f"{params.width}x{params.height}",
+        "-r",
+        str(params.fps),
+        "-i",
+        "pipe:0",
+        "-an",
+        "-c:v",
+        params.encoder,
+    ]
+    if params.encoder == "libx264":
+        command += ["-preset", "ultrafast", "-tune", "zerolatency"]
+    else:
+        command += ["-tune", "zerolatency"]
+    command += [
+        "-bf",
+        "0",
+        "-g",
+        str(params.fps),
+        "-b:v",
+        f"{params.bitrate_kbps}k",
+        "-maxrate",
+        f"{params.bitrate_kbps}k",
+        "-bufsize",
+        f"{params.bitrate_kbps * 2}k",
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "flv",
+        "pipe:1",
+    ]
+    return command
+
+
+def build_capture_command(
+    params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg"
+) -> list[str]:
+    """构造采集到原始像素的 FFmpeg 命令行（仅 GDI 后端用）。"""
+    if backend != "gdi":
+        raise ValueError(f"只有 gdi 后端用 FFmpeg 采集，收到 {backend!r}")
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-f",
+        "gdigrab",
+        "-framerate",
+        str(params.fps),
+        "-i",
+        "desktop",
+        "-pix_fmt",
+        "bgra",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]
+```
+
+`castbridge/sender/capture.py`：
+
+```python
+"""屏幕采集后端：WGC → DXGI → GDI 三级降级。
+
+本机 FFmpeg 没有 ddagrab 与 gfxcapture，所以 DXGI 走 dxcam，WGC 走 windows-capture，
+GDI 走 FFmpeg 的 gdigrab 子进程。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+BACKEND_NAMES = ("wgc", "dxgi", "gdi")
+
+
+@dataclass(frozen=True)
+class CaptureFrame:
+    """一帧屏幕画面。"""
+
+    width: int
+    height: int
+    timestamp_ms: int
+    pixels: bytes
+
+
+class CaptureBackend(ABC):
+    """采集后端的公共接口。"""
+
+    name: str = ""
+
+    def start(self) -> None:
+        """开始采集。"""
+
+    @abstractmethod
+    def grab(self) -> CaptureFrame | None:
+        """取一帧，没有新帧时返回 None。"""
+
+    def stop(self) -> None:
+        """停止采集并释放资源。"""
+
+
+class WgcBackend(CaptureBackend):
+    """Windows Graphics Capture 后端。"""
+
+    name = "wgc"
+
+    def __init__(self, monitor_index: int = 0) -> None:
+        self.monitor_index = monitor_index
+        self._capturer = None
+        self._frame = None
+        self._event = None
+
+    def start(self) -> None:
+        from windows_capture import WindowsCapture, FrameProcessor
+
+        self._capturer = WindowsCapture(
+            monitor_index=self.monitor_index, draw_cursor=True
+        )
+        self._processor = FrameProcessor(self._capturer)
+        self._event = self._processor.event
+
+    def grab(self) -> CaptureFrame | None:
+        if self._processor is None:
+            return None
+        frame = self._processor.get_next()
+        if frame is None:
+            return None
+        array = frame.to_array(format="bgra")
+        return CaptureFrame(
+            width=array.shape[1],
+            height=array.shape[0],
+            timestamp_ms=int(time.monotonic() * 1000),
+            pixels=array.tobytes(),
+        )
+
+    def stop(self) -> None:
+        self._capturer = None
+        self._processor = None
+        self._frame = None
+
+
+class DxgiBackend(CaptureBackend):
+    """DXGI Desktop Duplication 后端。"""
+
+    name = "dxgi"
+
+    def __init__(self, monitor_index: int = 0) -> None:
+        self.monitor_index = monitor_index
+        self._camera = None
+
+    def start(self) -> None:
+        import dxcam
+
+        self._camera = dxcam.create(device_id=0, output_idx=self.monitor_index)
+
+    def grab(self) -> CaptureFrame | None:
+        if self._camera is None:
+            return None
+        array = self._camera.grab()
+        if array is None:
+            return None
+        return CaptureFrame(
+            width=array.shape[1],
+            height=array.shape[0],
+            timestamp_ms=int(time.monotonic() * 1000),
+            pixels=array.tobytes(),
+        )
+
+    def stop(self) -> None:
+        if self._camera is not None:
+            try:
+                self._camera.release()
+            except Exception:  # noqa: BLE001 - 释放失败不影响主流程
+                LOGGER.debug("释放 dxcam 失败", exc_info=True)
+        self._camera = None
+
+
+class GdiBackend(CaptureBackend):
+    """FFmpeg gdigrab 子进程后端。"""
+
+    name = "gdi"
+
+    def __init__(self, width: int = 1920, height: int = 1080, fps: int = 60) -> None:
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def start(self) -> None:
+        from castbridge.sender.encoder import EncodeParams, build_capture_command
+
+        params = EncodeParams(
+            width=self.width, height=self.height, fps=self.fps, bitrate_kbps=0,
+            encoder="libx264",
+        )
+        self._process = subprocess.Popen(
+            build_capture_command(params, "gdi"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def grab(self) -> CaptureFrame | None:
+        if self._process is None or self._process.stdout is None:
+            return None
+        size = self.width * self.height * 4
+        data = self._process.stdout.read(size)
+        if not data or len(data) < size:
+            return None
+        return CaptureFrame(
+            width=self.width,
+            height=self.height,
+            timestamp_ms=int(time.monotonic() * 1000),
+            pixels=data,
+        )
+
+    def stop(self) -> None:
+        if self._process is not None:
+            self._process.kill()
+            self._process.wait(timeout=5)
+            self._process = None
+
+
+def select_backend(preferred: str | None = None) -> CaptureBackend:
+    """选择采集后端。preferred 为 None 时按 WGC → DXGI → GDI 降级。"""
+    if preferred is not None and preferred not in BACKEND_NAMES:
+        raise ValueError(f"未知采集后端 {preferred!r}，可选：{BACKEND_NAMES}")
+    order = (preferred,) if preferred is not None else BACKEND_NAMES
+    for name in order:
+        backend = {"wgc": WgcBackend, "dxgi": DxgiBackend, "gdi": GdiBackend}[name]()
+        try:
+            backend.start()
+        except Exception:  # noqa: BLE001 - 换下一个后端
+            LOGGER.warning("采集后端 %s 不可用，尝试下一个", name, exc_info=True)
+            continue
+        LOGGER.info("使用采集后端 %s", name)
+        return backend
+    raise RuntimeError("没有可用的屏幕采集后端")
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
+Expected: PASS（7 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/capture.py castbridge/sender/encoder.py tests/unit/test_encoder.py tests/unit/test_capture.py
+git commit -m "feat(sender): 新增采集后端三级降级与编码器探测"
+```
+
+---
+
+### Task 13: 假电视桩
+
+**Files:**
+- Create: `tests/fake_tv/__init__.py`
+- Create: `tests/fake_tv/server.py`
+- Create: `tests/unit/test_fake_tv.py`
+
+**Interfaces:**
+- Consumes: `castbridge.sender.protocol.rtsp.RtspRequest`、`castbridge.sender.protocol.seal.SealedFrame`、`castbridge.sender.protocol.seal.Sealer`
+- Produces:
+  - `@dataclass class FakeTvSession`：`video_frames: list[bytes]`（解开的明文帧）、`audio_frames: list[bytes]`、`setup_order: list[str]`、`headers: dict[str, str]`、`announced: bool`、`recorded: bool`
+  - `class FakeAirPlayTv`：`__init__(host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32)`；属性 `port: int`、`session: FakeTvSession`；`async def start() -> None`；`async def stop() -> None`
+
+**行为约定**：
+1. 接受一次 RTSP `ANNOUNCE` → 回 `200 OK`，记录请求头
+2. 接受 `SETUP`（URL 含 `audio` 记为音频流，否则视频流）→ 回 `200 OK`，头带 `Transport: RTP/AVP/TCP;unicast;interleaved=0-1`，并把顺序记入 `setup_order`
+3. 接受 `RECORD` → 回 `200 OK`
+4. 收到 interleaved 帧（首字节 `0x24`）时，用 `sealer_key` 构造的 `Sealer` 解开，还原明文存入 `session.video_frames`
+5. 同一个连接上 RTSP 请求与 interleaved 数据混排，必须能正确分流
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_fake_tv.py`：
+
+```python
+import asyncio
+
+from castbridge.sender.protocol.rtsp import RtspClient
+from castbridge.sender.protocol.seal import Sealer
+from tests.fake_tv.server import FakeAirPlayTv
+
+
+def test_fake_tv_records_setup_order():
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            client = RtspClient("127.0.0.1", tv.port)
+            await client.connect()
+            await client.announce({"Content-Type": "application/x-apple-binary-plist"}, b"")
+            await client.setup(
+                "rtsp://127.0.0.1/video",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+            )
+            await client.setup(
+                "rtsp://127.0.0.1/audio",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=2-3"},
+            )
+            await client.close()
+            return tv.session.setup_order
+        finally:
+            await tv.stop()
+
+    assert asyncio.run(scenario()) == ["video", "audio"]
+
+
+def test_fake_tv_decrypts_sealed_frame():
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            client = RtspClient("127.0.0.1", tv.port)
+            await client.connect()
+            await client.announce({}, b"")
+            await client.setup("rtsp://127.0.0.1/video", {})
+            await client.record({}, b"")
+            sealer = Sealer(b"k" * 32)
+            await client.send_interleaved(0, sealer.seal_raw(b"\x01\x02\x03", 1))
+            await asyncio.sleep(0.1)
+            await client.close()
+            return tv.session.video_frames
+        finally:
+            await tv.stop()
+
+    assert asyncio.run(scenario()) == [b"\x01\x02\x03"]
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_fake_tv.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'tests.fake_tv'`
+
+- [ ] **Step 3: 写实现**
+
+`tests/fake_tv/__init__.py` 留空。
+
+`tests/fake_tv/server.py`：
+
+```python
+"""一台假的 AirPlay 接收端，用来在没有真电视时验证发送端。
+
+它实现我们关心的那一部分协议：ANNOUNCE / SETUP / RECORD，以及 RTSP interleaved
+数据帧；收到的密文用同一个密钥解开，还原出明文帧供断言。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from dataclasses import dataclass, field
+
+from castbridge.sender.protocol.rtsp import RtspRequest
+from castbridge.sender.protocol.seal import SealedFrame, Sealer
+
+INTERLEAVED = 0x24
+
+
+@dataclass
+class FakeTvSession:
+    """一次镜像会话中假电视记录到的内容。"""
+
+    video_frames: list[bytes] = field(default_factory=list)
+    audio_frames: list[bytes] = field(default_factory=list)
+    setup_order: list[str] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+    announced: bool = False
+    recorded: bool = False
+
+
+class FakeAirPlayTv:
+    """假电视：一个最小 RTSP 服务端。"""
+
+    def __init__(
+        self, host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.session = FakeTvSession()
+        self._server: asyncio.AbstractServer | None = None
+        self._sealer = Sealer(sealer_key)
+        self._tasks: list[asyncio.Task[None]] = []
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, self.host, self.port)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        self._tasks.clear()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        buffer = bytearray()
+        try:
+            while True:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                while buffer:
+                    if buffer[0] == INTERLEAVED:
+                        if len(buffer) < 4:
+                            break
+                        length = struct.unpack_from(">H", buffer, 2)[0]
+                        if len(buffer) < 4 + length:
+                            break
+                        payload = bytes(buffer[4 : 4 + length])
+                        del buffer[: 4 + length]
+                        self._on_interleaved(payload)
+                        continue
+
+                    index = buffer.find(b"\r\n\r\n")
+                    if index < 0:
+                        break
+                    head = bytes(buffer[:index])
+                    lines = head.decode("utf-8", "replace").split("\r\n")
+                    if not lines or not lines[0]:
+                        del buffer[: index + 4]
+                        continue
+                    parts = lines[0].split(" ", 2)
+                    method = parts[0]
+                    url = parts[1] if len(parts) > 1 else "/"
+                    headers: dict[str, str] = {}
+                    for line in lines[1:]:
+                        if ":" in line:
+                            key, _, value = line.partition(":")
+                            headers[key.strip().lower()] = value.strip()
+                    length = int(headers.get("content-length", "0") or 0)
+                    if len(buffer) < index + 4 + length:
+                        break
+                    body = bytes(buffer[index + 4 : index + 4 + length])
+                    del buffer[: index + 4 + length]
+                    await self._dispatch(RtspRequest(method, url, headers, body), writer)
+        except (asyncio.IncompleteReadError, ConnectionResetError):
+            pass
+        finally:
+            writer.close()
+
+    def _on_interleaved(self, payload: bytes) -> None:
+        try:
+            sealed = SealedFrame.from_bytes(payload)
+            self.session.video_frames.append(self._sealer.open(sealed))
+        except Exception:  # noqa: BLE001 - 解不开就当噪声丢弃
+            return
+
+    async def _dispatch(
+        self, request: RtspRequest, writer: asyncio.StreamWriter
+    ) -> None:
+        cseq = request.headers.get("cseq", "1")
+        if request.method == "ANNOUNCE":
+            self.session.announced = True
+            self.session.headers.update(request.headers)
+            await self._reply(writer, 200, "OK", cseq)
+        elif request.method == "SETUP":
+            kind = "audio" if "audio" in request.url.lower() else "video"
+            self.session.setup_order.append(kind)
+            await self._reply(
+                writer,
+                200,
+                "OK",
+                cseq,
+                extra={"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+            )
+        elif request.method == "RECORD":
+            self.session.recorded = True
+            await self._reply(writer, 200, "OK", cseq)
+        else:
+            await self._reply(writer, 200, "OK", cseq)
+
+    async def _reply(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        cseq: str,
+        extra: dict[str, str] | None = None,
+    ) -> None:
+        payload = f"RTSP/1.0 {status} {reason}\r\nCSeq: {cseq}\r\n".encode("utf-8")
+        for key, value in (extra or {}).items():
+            payload += f"{key}: {value}\r\n".encode("utf-8")
+        payload += b"Content-Length: 0\r\n\r\n"
+        writer.write(payload)
+        await writer.drain()
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_fake_tv.py -q`
+Expected: PASS（2 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add tests/fake_tv tests/unit/test_fake_tv.py
+git commit -m "test(sender): 新增假电视桩用于协议链路验证"
+```
+---
+
+### Task 14: 发送会话编排
+
+**Files:**
+- Create: `castbridge/sender/session.py`
+- Create: `castbridge/sender/probe.py`
+- Create: `tests/integration/test_end_to_end.py`
+
+**Interfaces:**
+- Consumes: `castbridge.core.discovery.AirPlayReceiver`、`castbridge.core.config.Settings`、`castbridge.sender.protocol.rtsp.RtspClient`、`castbridge.sender.protocol.seal.Sealer`
+- Produces:
+  - `@dataclass(frozen=True) class SessionResult`：`frames_sent: int`、`bytes_sent: int`、`seconds: float`、`stopped_reason: str`
+  - `class MirrorSession`：`__init__(receiver: AirPlayReceiver, settings: Settings, sealer: Sealer, client: RtspClient | None = None)`；`async def setup() -> None`；`async def send_frame(payload: bytes) -> int`；`async def run(max_frames: int | None = None, frame_payload: bytes = b"") -> SessionResult`；`async def stop() -> None`
+  - `castbridge/sender/probe.py`：`PROBE_SHAPES = ("video-first", "audio-first")`；`def choose_shape(order: list[str]) -> str`；`def load_shape(path: Path) -> str | None`；`def save_shape(path: Path, shape: str) -> None`
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/integration/test_end_to_end.py`：
+
+```python
+import asyncio
+
+from castbridge.core.config import Settings
+from castbridge.core.discovery import parse_txt_record
+from castbridge.sender.protocol.seal import Sealer
+from castbridge.sender.session import MirrorSession
+from tests.fake_tv.server import FakeAirPlayTv
+
+
+def test_session_sends_frames_to_fake_tv():
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            receiver = parse_txt_record(
+                "假电视", "127.0.0.1", tv.port, {"features": "1"}
+            )
+            session = MirrorSession(
+                receiver=receiver,
+                settings=Settings(fps=60, include_audio=False),
+                sealer=Sealer(b"k" * 32),
+            )
+            result = await session.run(max_frames=3, frame_payload=b"\xaa\xbb\xcc")
+            await session.stop()
+            return result, tv.session
+        finally:
+            await tv.stop()
+
+    result, session = asyncio.run(scenario())
+    assert result.frames_sent == 3
+    assert result.bytes_sent > 0
+    assert session.announced is True
+    assert session.recorded is True
+    assert session.setup_order == ["video"]
+    assert session.video_frames == [b"\xaa\xbb\xcc"] * 3
+
+
+def test_probe_shape_follows_setup_order():
+    from castbridge.sender.probe import choose_shape
+
+    assert choose_shape(["video", "audio"]) == "video-first"
+    assert choose_shape(["audio", "video"]) == "audio-first"
+    assert choose_shape([]) == "video-first"
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/integration/test_end_to_end.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.session'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/probe.py`：
+
+```python
+"""记录并记忆电视接受的 SETUP 形态。
+
+不同厂商的电视对「先 SETUP 音频还是先 SETUP 视频」要求不同，成功过的形态要记住，
+下次直接用。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+PROBE_SHAPES = ("video-first", "audio-first")
+
+
+def choose_shape(order: list[str]) -> str:
+    """按观察到的 SETUP 顺序返回形态名。"""
+    if not order:
+        return "video-first"
+    return "audio-first" if order[0] == "audio" else "video-first"
+
+
+def load_shape(path: Path) -> str | None:
+    """读取记住的形态。"""
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    shape = data.get("shape")
+    return shape if shape in PROBE_SHAPES else None
+
+
+def save_shape(path: Path, shape: str) -> None:
+    """记住形态。"""
+    if shape not in PROBE_SHAPES:
+        raise ValueError(f"未知形态 {shape!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"shape": shape}, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+```
+
+`castbridge/sender/session.py`：
+
+```python
+"""发送端会话编排：RTSP 会话 + 帧密封 + 推送。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from dataclasses import dataclass
+
+from castbridge.core.config import Settings
+from castbridge.core.discovery import AirPlayReceiver
+from castbridge.core.logging import get_logger
+from castbridge.sender.protocol.rtsp import RtspClient
+from castbridge.sender.protocol.seal import Sealer
+
+LOGGER = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class SessionResult:
+    """一次会话的结果。"""
+
+    frames_sent: int = 0
+    bytes_sent: int = 0
+    seconds: float = 0.0
+    stopped_reason: str = ""
+
+
+class MirrorSession:
+    """把加密后的帧推给接收端。
+
+    帧的来源由外部注入（采集 + 编码管线），本类只负责会话与传输，便于端到端测试。
+    """
+
+    def __init__(
+        self,
+        receiver: AirPlayReceiver,
+        settings: Settings,
+        sealer: Sealer,
+        client: RtspClient | None = None,
+    ) -> None:
+        self.receiver = receiver
+        self.settings = settings
+        self.sealer = sealer
+        self.client = client or RtspClient(receiver.address, receiver.port)
+        self._counter = 0
+        self._stop = asyncio.Event()
+
+    async def setup(self) -> None:
+        """建立 RTSP 会话：ANNOUNCE → SETUP → RECORD。"""
+        await self.client.connect()
+        await self.client.announce(
+            {
+                "Content-Type": "application/x-apple-binary-plist",
+                "x-apple-version": "1.0",
+                "x-apple-client-name": "CastBridge",
+                "x-apple-client-id": self.settings.device_name,
+            },
+            b"",
+        )
+        await self.client.setup(
+            f"rtsp://{self.receiver.address}/video",
+            {
+                "Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
+                "Content-Type": "video/mp4",
+            },
+        )
+        if self.settings.include_audio:
+            await self.client.setup(
+                f"rtsp://{self.receiver.address}/audio",
+                {
+                    "Transport": "RTP/AVP/TCP;unicast;interleaved=2-3",
+                    "Content-Type": "audio/mpeg",
+                },
+            )
+        await self.client.record({"Range": "npt=0.000-"}, b"")
+
+    async def send_frame(self, payload: bytes) -> int:
+        """密封并推送一帧，返回本次使用的计数器。"""
+        counter = self._counter
+        self._counter += 1
+        await self.client.send_interleaved(0, self.sealer.seal_raw(payload, counter))
+        return counter
+
+    async def stop(self) -> None:
+        self._stop.set()
+        await self.client.close()
+
+    async def run(
+        self, max_frames: int | None = None, frame_payload: bytes = b""
+    ) -> SessionResult:
+        """跑一次会话；max_frames 为 None 时一直跑到 stop() 被调用。"""
+        started = time.monotonic()
+        frames = 0
+        total_bytes = 0
+        reason = "完成"
+        await self.setup()
+        try:
+            while not self._stop.is_set():
+                if max_frames is not None and frames >= max_frames:
+                    reason = "达到 max_frames"
+                    break
+                sealed = self.sealer.seal_raw(frame_payload, self._counter)
+                self._counter += 1
+                await self.client.send_interleaved(0, sealed)
+                frames += 1
+                total_bytes += len(sealed)
+                await asyncio.sleep(1 / max(1, self.settings.fps))
+        except asyncio.CancelledError:
+            reason = "被取消"
+            raise
+        except Exception as exc:  # noqa: BLE001 - 记录后结束会话
+            LOGGER.exception("会话异常结束")
+            reason = f"异常：{exc}"
+        finally:
+            await self.client.close()
+        return SessionResult(
+            frames_sent=frames,
+            bytes_sent=total_bytes,
+            seconds=time.monotonic() - started,
+            stopped_reason=reason,
+        )
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/integration/test_end_to_end.py -q`
+Expected: PASS（2 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/session.py castbridge/sender/probe.py tests/integration
+git commit -m "feat(sender): 新增发送会话编排与形态记忆"
+```
+---
+
+### Task 15: CLI 骨架
+
+**Files:**
+- Create: `castbridge/core/cli.py`
+- Create: `tests/unit/test_cli.py`
+
+**Interfaces:**
+- Consumes: `castbridge.core.discovery.discover`、`castbridge.core.config.ConfigStore`、`castbridge.sender.encoder.probe_encoders`
+- Produces:
+  - `def build_parser() -> argparse.ArgumentParser`
+  - `def main(argv: list[str] | None = None) -> int`（`scan` / `doctor` / `send` 三个子命令）
+
+**行为约定**：
+- `castbridge scan` 列出发现的接收端（名称、地址、是否支持镜像、是否需要 FairPlay）；无设备时打印提示并返回 0
+- `castbridge doctor` 打印 FFmpeg 路径、可用编码器、采集后端可用性、Python 版本；任何一项缺失都打印警告但仍返回 0
+- `castbridge send --device NAME` 找到匹配的接收端后启动会话；找不到时返回 2
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_cli.py`：
+
+```python
+import pytest
+
+from castbridge.core.cli import build_parser, main
+
+
+def test_parser_has_expected_subcommands():
+    parser = build_parser()
+    actions = [
+        action for action in parser._actions if action.__class__.__name__ == "_SubParsersAction"
+    ]
+    names = set(actions[0].choices.keys())
+    assert {"scan", "doctor", "send"} <= names
+
+
+def test_scan_without_devices_returns_zero(monkeypatch, capsys):
+    monkeypatch.setattr("castbridge.core.cli.discover", lambda timeout=3.0: [])
+    assert main(["scan"]) == 0
+    assert "未发现" in capsys.readouterr().out
+
+
+def test_send_without_matching_device_returns_two(monkeypatch):
+    monkeypatch.setattr("castbridge.core.cli.discover", lambda timeout=3.0: [])
+    assert main(["send", "--device", "不存在"]) == 2
+
+
+def test_doctor_runs_and_returns_zero(monkeypatch, capsys):
+    assert main(["doctor"]) == 0
+    assert "ffmpeg" in capsys.readouterr().out.lower()
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_cli.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.core.cli'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/core/cli.py`：
+
+```python
+"""命令行入口。
+
+castbridge scan      列出局域网内的 AirPlay 接收端
+castbridge doctor    自查 FFmpeg / 编码器 / 采集后端
+castbridge send      向指定接收端投屏
+"""
+
+from __future__ import annotations
+
+import argparse
+import platform
+import shutil
+import sys
+
+from castbridge.core.config import ConfigStore
+from castbridge.core.discovery import discover
+from castbridge.core.logging import get_logger, setup_logging
+from castbridge.sender.encoder import probe_encoders
+
+LOGGER = get_logger(__name__)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造命令行解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="castbridge", description="AirPlay 镜像投屏：PC 投到电视，苹果设备投到本机"
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan = subparsers.add_parser("scan", help="列出局域网内的 AirPlay 接收端")
+    scan.add_argument("--timeout", type=float, default=3.0, help="扫描秒数")
+
+    doctor = subparsers.add_parser("doctor", help="自查运行环境")
+
+    send = subparsers.add_parser("send", help="向接收端投屏")
+    send.add_argument("--device", required=True, help="接收端名称")
+    send.add_argument("--timeout", type=float, default=3.0, help="扫描秒数")
+
+    return parser
+
+
+def _cmd_scan(timeout: float) -> int:
+    receivers = discover(timeout=timeout)
+    if not receivers:
+        print("未发现 AirPlay 接收端。检查是否在同一局域网、是否开启了访客网络隔离。")
+        return 0
+    print(f"发现 {len(receivers)} 台接收端：")
+    for item in receivers:
+        mirror = "支持镜像" if item.supports_mirroring else "不支持镜像"
+        fairplay = "需 FairPlay" if item.needs_fairplay else "免 FairPlay"
+        print(
+            f"  - {item.name}  {item.address}:{item.port}  "
+            f"[{mirror}][{fairplay}]  model={item.model or '未知'}"
+        )
+    return 0
+
+
+def _cmd_doctor() -> int:
+    print(f"Python: {platform.python_version()} ({sys.executable})")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        print(f"FFmpeg: {ffmpeg}")
+    else:
+        print("FFmpeg: 未找到 —— 请安装并加入 PATH")
+    encoders = probe_encoders()
+    if encoders:
+        print(f"可用编码器: {', '.join(encoders)}")
+    else:
+        print("可用编码器: 无 —— 投屏将不可用")
+    try:
+        from castbridge.sender.capture import select_backend
+
+        backend = select_backend()
+        print(f"采集后端: {backend.name}")
+        backend.stop()
+    except Exception as exc:  # noqa: BLE001 - doctor 只报告不失败
+        print(f"采集后端: 不可用（{exc}）")
+    return 0
+
+
+def _cmd_send(device: str, timeout: float) -> int:
+    receivers = discover(timeout=timeout)
+    matches = [item for item in receivers if item.name == device]
+    if not matches:
+        print(f"未找到名为 {device!r} 的接收端。可用设备：")
+        for item in receivers:
+            print(f"  - {item.name}")
+        return 2
+    receiver = matches[0]
+    if not receiver.supports_mirroring:
+        print(f"{receiver.name} 不支持视频镜像（features={receiver.features:#x}）。")
+        return 3
+    if receiver.needs_fairplay:
+        print(f"{receiver.name} 需要 Apple FairPlay 握手，本版本尚未实现。")
+        return 3
+    print(f"正在向 {receiver.name}（{receiver.address}）投屏……")
+    print("投屏会话将在后续里程碑接入真实采集与编码管线。")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """命令行主入口，返回进程退出码。"""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    setup_logging("INFO")
+
+    if args.command == "scan":
+        return _cmd_scan(args.timeout)
+    if args.command == "doctor":
+        return _cmd_doctor()
+    if args.command == "send":
+        return _cmd_send(args.device, args.timeout)
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_cli.py -q`
+Expected: PASS（4 passed）
+
+再跑全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: 全部 PASS（≥ 69 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/core/cli.py tests/unit/test_cli.py
+git commit -m "feat(cli): 新增 scan/doctor/send 命令行骨架"
+```
+
+---
+
+## 完成标准
+
+计划 #1 全部任务完成后应满足：
+
+- `.\.venv\Scripts\python.exe -m pytest -q` 全绿（≥ 69 passed）
+- `.\.venv\Scripts\python.exe -m castbridge.core.cli scan` 能列出局域网内的接收端
+- `.\.venv\Scripts\python.exe -m castbridge.core.cli doctor` 输出 FFmpeg/编码器/采集后端状态
+- 假电视端到端测试证明：ANNOUNCE → SETUP → RECORD 链路可用，密封的帧能被假电视解开并还原
+- 仓库工作区干净，`git log` 有 15 次可读的中文提交
+
+**明确留给后续计划的事项**：真电视联调与时延实测（M2）、UxPlay 接收端集成（M3）、托盘 UI 与打包发版（M4）。
