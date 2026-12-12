@@ -29,6 +29,7 @@
 | Python 3.14 无法安装 `pyzeroconf` 等多数依赖 | **固定 Python 3.12**（本机 3.9–3.14 可用，已建 3.12 venv） |
 | 本机**缺 CMake、缺 `cl`（MSVC 未入 PATH）** | UxPlay 自编需先装 VS Build Tools + CMake；M3 起步用官方预编译包 |
 | 已验证可装：`windows-capture 2.0.1`、`dxcam 0.3.0`、`PySide6 6.12.1`、`pyatv 0.18.0`、`zeroconf 0.154.1`、`av 19.1.0`、`cryptography 51.0.1`、`sounddevice 0.5.6`、`pyinstaller 6.22.3`、`pytest 9.2.0` | 依赖矩阵已锁定，无需再验证 |
+| 虚拟环境已建于 `<repo>/.venv`（Python 3.12），索引设为清华源 | 后续开发直接用 `.\.venv\Scripts\python.exe` |
 | git 全局身份是占位符 `Your Name <you@example.com>` | 推送前需设置仓库级身份 |
 
 ## 3. 总体架构
@@ -72,10 +73,10 @@ castbridge/
   core/       discovery.py  config.py  logging.py  cli.py
   sender/     capture/{wgc,dxgi,gdi}.py  encoder.py  probe.py  session.py
               protocol/{hap,rtsp,flv,seal}.py  timing/{ntp,ptp}.py
-  receiver/   uxplay/（submodule）  render.py  audio.py  bridge.py
+  receiver/   render.py  audio.py  bridge.py      # 封装 vendor/uxplay 的输出
   ui/         tray.py  window.py  i18n.py
   tests/      unit/  fake_tv/  integration/
-  vendor/     uxplay/（submodule 落地处）
+  vendor/     uxplay/                                 # UxPlay 子模块（唯一落地处）
   docs/       superpowers/specs/  protocol-notes.md
 ```
 
@@ -178,3 +179,13 @@ WGC/DXGI 采集 ──► GPU 纹理 ──► 硬编 H.264 ──► 封装密�
 - 录制功能（UxPlay 有 mp4 能力，暂不集成）
 - Android / iOS 客户端
 - macOS / Linux 客户端（协议层保持可移植，但不交付）
+
+## 11. 实施计划的拆分
+
+本规格涵盖两个独立子系统，**不作为单一实施计划执行**。实施计划按里程碑拆分：
+
+- **计划 #1（首个）**：M0 + M1 —— 仓库骨架、CI、`core/`、以及发送端的协议链路与假电视桩测试。交付物是「假电视能出画面、真电视尚未验证」
+- **计划 #2**：M2 —— 真电视 probe 与时延调优（依赖计划 #1，且需真电视在线）
+- **计划 #3**：M3 + M4 —— 接收端集成、UI、打包发版
+
+每个计划独立走「写计划 → 实现 → 验证 → 提交」循环。
