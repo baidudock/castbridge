@@ -1,0 +1,180 @@
+# CastBridge 投屏软件 · 设计规格
+
+- 日期：2026-12-12
+- 状态：已评审通过（用户确认第 1–4 节设计）
+- 许可：GPL-3.0
+- 仓库：`C:\Users\Lenovo\source\repos\castbridge`
+- 运行时：Python 3.12 / Windows 11 (10.0.26300)
+
+## 1. 项目定位
+
+一个开源的 Windows 投屏软件，两个方向：
+
+| # | 方向 | 协议角色 | 目标延迟 |
+|---|---|---|---|
+| 功能 1 | 本机 PC 屏幕 + 声音 → 安卓电视 | AirPlay 镜像**发送端** | ≤ 300ms（跟手） |
+| 功能 2 | iPhone/iPad/Mac → 本机 PC | AirPlay 镜像**接收端** | ≤ 300ms（跟手） |
+
+目标电视为**第三方 AirPlay 2 电视**（已验证：iPhone 可投出画面，非仅音频），因此 PC→电视走**真 AirPlay 镜像协议**而非 HLS。
+
+## 2. 环境事实（已实测，勿重复踩坑）
+
+| 事实 | 影响 |
+|---|---|
+| 本机 GPU：Intel UHD Graphics + NVIDIA GeForce MX350（2GB，驱动 531.86） | 编码器需运行时探测，NVENC 可能不稳，需 `h264_mf` 兜底 |
+| 本机 FFmpeg 9.1（gyan.dev full build）**无** `ddagrab`、**无** `gfxcapture` | 采集不能用 FFmpeg 的 Desktop Duplication，须用 `windows-capture`(WGC) 或 `dxcam`(DXGI) |
+| 本机 FFmpeg 有 `h264_qsv` / `h264_nvenc` / `h264_mf` / `libx264` | 编码器候选集足够 |
+| **`pyzeroconf` 在 pypi.org / 阿里 / 清华镜像全部 404** | **必须用旧名包 `zeroconf`**（各镜像均可用，0.154.1） |
+| 腾讯云镜像对所有包均 404 | 索引用清华源 |
+| Python 3.14 无法安装 `pyzeroconf` 等多数依赖 | **固定 Python 3.12**（本机 3.9–3.14 可用，已建 3.12 venv） |
+| 本机**缺 CMake、缺 `cl`（MSVC 未入 PATH）** | UxPlay 自编需先装 VS Build Tools + CMake；M3 起步用官方预编译包 |
+| 已验证可装：`windows-capture 2.0.1`、`dxcam 0.3.0`、`PySide6 6.12.1`、`pyatv 0.18.0`、`zeroconf 0.154.1`、`av 19.1.0`、`cryptography 51.0.1`、`sounddevice 0.5.6`、`pyinstaller 6.22.3`、`pytest 9.2.0` | 依赖矩阵已锁定，无需再验证 |
+| git 全局身份是占位符 `Your Name <you@example.com>` | 推送前需设置仓库级身份 |
+
+## 3. 总体架构
+
+```
+┌──────────────── CastBridge · Python 3.12 · Windows 11 ────────────────┐
+│ core/        共享内核                                                  │
+│   discovery   mDNS 浏览/注册（zeroconf）                               │
+│   config      %APPDATA%\CastBridge\settings.json + pairings/          │
+│   logging     结构化日志 + 管线逐级时延统计                             │
+│   cli         send / receive / scan / doctor / probe 子命令            │
+├────────────────────────────────────────────────────────────────────────┤
+│ sender/      功能 1：PC → 安卓电视（AirPlay 镜像发送端）                │
+│   capture    WGC(windows-capture) → DXGI(dxcam) → GDI 三级降级         │
+│   encoder    h264_qsv │ h264_nvenc │ h264_mf │ libx264 自动择优        │
+│   protocol   HAP 配对(PIN) / RTSP 会话 / FLV 封装 / ChaCha20-Poly1305  │
+│   timing     NTP 应答(UDP 7880-7889) / PTP(UDP 319,320)                │
+├────────────────────────────────────────────────────────────────────────┤
+│ receiver/    功能 2：苹果设备 → 本机（AirPlay 镜像接收端）              │
+│   uxplay     FDH2/UxPlay 子模块(GPL-3.0，官方支持 Windows)              │
+│   render     -vrtp → SDP → FFmpeg D3D11VA 硬解 → 低延迟渲染窗口        │
+│   audio      -artp L16 → WASAPI 低延迟输出                             │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 复用与许可
+
+| 来源 | 许可 | 用法 |
+|---|---|---|
+| [MirrorBridge](https://github.com/draczer01/mirrorbridge) `mirror/` 模块 | MIT | 发送端协议实现基础，**必须保留原版权声明** |
+| MirrorBridge `fairplay/` | LGPL-3.0 | **不进第一期**（目标电视非 Apple TV，不需要 FairPlay 握手）；仅留接口 |
+| [FDH2/UxPlay](https://github.com/FDH2/UxPlay) | GPL-3.0 | 接收端，**submodule 引入** |
+| [pyatv](https://github.com/postlund/pyatv) | MIT | 设备发现与 PIN 配对 |
+
+整体以 **GPL-3.0** 发布；`THIRD_PARTY_NOTICES` 需列出全部组件来源与许可。
+
+### 3.2 目录结构
+
+```
+castbridge/
+  core/       discovery.py  config.py  logging.py  cli.py
+  sender/     capture/{wgc,dxgi,gdi}.py  encoder.py  probe.py  session.py
+              protocol/{hap,rtsp,flv,seal}.py  timing/{ntp,ptp}.py
+  receiver/   uxplay/（submodule）  render.py  audio.py  bridge.py
+  ui/         tray.py  window.py  i18n.py
+  tests/      unit/  fake_tv/  integration/
+  vendor/     uxplay/（submodule 落地处）
+  docs/       superpowers/specs/  protocol-notes.md
+```
+
+## 4. 功能 1：PC → 安卓电视（发送端）
+
+### 4.1 会话流程
+
+1. **发现** — mDNS 浏览 `_airplay._tcp`，读 TXT 记录 `deviceid / model / features / srcvers / vv / pk`。
+   `features` 位判定：bit0 = 视频镜像，bit14 = 需 FairPlay。目标电视为 bit0=1 且 bit14=0 → 走免 FairPlay 镜像路径。
+2. **配对** — HAP `pair-setup`（PIN）→ `pair-verify` → 凭据存 `pairings/<deviceid>.json` → 派生会话密钥（pair-verify shared secret）。
+3. **会话** — TCP 7000 RTSP：`ANNOUNCE`(plist) → `SETUP`(视频流/音频流，顺序依 probe 结果) → `RECORD`。
+4. **推流** — H.264 ES → FLV 帧封装 → ChaCha20-Poly1305 密封（密钥经 HKDF 从会话密钥派生）→ TCP；音频 AAC/PCM → 打包密封 → UDP/TCP。
+5. **授时** — 电视主动询问时间（NTP over UDP 7880-7889），我们应答；电视认 PTP 时改走 PTP（UDP 319/320）。
+
+### 4.2 低延迟管线
+
+```
+WGC/DXGI 采集 ──► GPU 纹理 ──► 硬编 H.264 ──► 封装密封 ──► TCP ──► 电视解码显示
+   1080p60         零拷贝        无 B 帧        ChaCha20      目标 <300ms
+音频: WASAPI loopback ──► 重采样 ──► AAC ──► 打包密封 ──► UDP
+```
+
+- 编码器自动择优顺序：`h264_qsv` → `h264_nvenc` → `h264_mf` → `libx264`（兜底）
+- 编码参数：`tune=zerolatency`、`bf=0`、GOP 60、1080p60、15–25 Mbps（可配）
+- **抖动策略**：宁可丢旧帧也不积压。迟到超过 1s 的帧直接丢弃至下一关键帧，保证画面「跟得上」而非「完整」
+- **关键帧策略**：起始必发；丢帧后立即补发；其余按需（避免静态文字频繁糊）
+- 帧时间戳：以本机单调时钟为基准 + NTP 偏移换算，供电视调度显示时刻
+
+### 4.3 形态探测（probe）
+
+国产 Android 电视的 AirPlay 实现差异大，可能要求特定的 SETUP 顺序（先音频/先视频）、avcC 头尾格式、H.264 头结束符。`probe` 子命令逐形态试探，成功形态写入 `mirroring.json` 供后续复用。
+
+### 4.4 测试
+
+- **单元**：FLV 封装、密封/HKDF 派生、RTSP 报文解析、编码器探测与降级
+- **集成**：**假电视桩**（重写 MirrorBridge `tests/fake_mirror_tv.py` 的思路）——电视侧完整实现 SETUP/RECORD/解密，断言送出的帧能被 FFmpeg 解回来
+- **真机**：M2 阶段在真电视上跑 probe + 时延测量（屏幕时钟 + 手机拍照法）
+
+## 5. 功能 2：苹果设备 → 本机（接收端）
+
+分两步推进：
+
+- **3a 快速可用（M3 前半）**：直接运行 UxPlay 官方 Windows 包（`uxplay.exe -pin 1234`），验证 iPhone 能在控制中心看到本机并镜像出画面。这同时提供**活的协议参考实现**，可用于抓包对照发送端实现
+- **3b 集成（M3 后半）**：UxPlay 以 submodule 引入并编译到 `vendor/uxplay/`
+  - 视频：UxPlay `-vrtp rtp://127.0.0.1:5000` → 本地生成 SDP → FFmpeg `-protocol_whitelist file,udp,rtp -i stream.sdp -hwaccel d3d11va` → 原始帧 → 渲染窗口
+  - 音频：UxPlay `-artp rtp://127.0.0.1:5002` → 解 L16 → WASAPI 共享模式低延迟输出（10–20ms 缓冲）
+  - 回退：若 UxPlay 的 GStreamer 渲染器在本机可用，直接使用（活动部件更少）
+
+## 6. 统一 UI 与打包
+
+- **托盘**：PySide6 托盘图标，两个主入口「投到电视」「接收投屏」
+- **主窗口**：设备列表（发送端=发现的电视；接收端=已连接的 iPhone）、PIN 输入框、画质/码率/延迟档位、实时状态（帧率、端到端时延、丢帧数、码率）
+- **CLI 一等公民**：
+  ```
+  castbridge send --device "客厅电视" [--monitor N | --window TITLE]
+  castbridge receive [--pin NNNNN]
+  castbridge scan [-v]
+  castbridge doctor
+  castbridge probe "客厅电视"
+  ```
+- **语言**：中文默认，英文可选
+- **打包**：PyInstaller onedir，附带 `ffmpeg.exe` 与 `uxplay.exe`
+- **CI**：GitHub Actions — Windows 跑全量 pytest；Ubuntu 跑跨平台协议层单测
+
+## 7. 验收标准
+
+| 项 | 指标 |
+|---|---|
+| 功能 1 | 电视出画面；端到端 **≤300ms**（画面时钟法实测）；声音同步；1080p60；断连可恢复 |
+| 功能 2 | iPhone 控制中心出现本机；画面 + 声音；端到端 **≤300ms**；PIN 配对可用 |
+| 通用 | 单 exe 启动；中文 UI；`doctor` 自查 FFmpeg/编码器/采集/网络；许可证声明齐全 |
+
+## 8. 里程碑
+
+| 里程碑 | 内容 | 估时 |
+|---|---|---|
+| M0 | 环境与骨架：依赖矩阵（已完成）、CI、README、协议笔记 | 1 天 |
+| M1 | 发送端：发现 → 配对 → RTSP 会话 → 视频/音频密封 → 电视出画面（假电视桩自动化测试） | 3–5 天 |
+| M2 | 真电视调优：probe 各 SETUP 形态、时延计、NTP/PTP、码率自适应 | 2–3 天 |
+| M3 | 接收端：UxPlay 官方包验证 → submodule 化 → `-vrtp`/`-artp` 接入 → 渲染与 PIN 界面 | 1 周 |
+| M4 | 统一 UI 与打包：托盘、配置、中文 i18n、PyInstaller、Release CI | 3–5 天 |
+
+## 9. 风险登记
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| 电视对 SETUP 形态挑剔 | M2 可能超期 | `probe` 逐形态试探 + `mirroring.json` 记忆；假电视桩覆盖 M1 逻辑正确性 |
+| UxPlay 需 CMake + MSVC | M3 阻塞 | 先用官方预编译包跑通协议；自编后补 |
+| `pyzeroconf` 不可用 | 阻断 | 改用 `zeroconf` 旧名包（已验证可用） |
+| MX350 驱动老（531.86） | 编码不稳 | 运行时探测 + `h264_mf` 兜底 |
+| 电视若仅支持 AirPlay 音频 | 功能 1 不可用 | 退路 HLS（3–7s 延迟，MirrorBridge 已实现）/ Chromecast |
+| WGC 在部分显卡/驱动上失效 | 采集降级 | 三级降级：WGC → DXGI(dxcam) → GDI |
+| iPhone 采集编码固有延迟 80–120ms | 功能 2 延迟预算紧张 | 端到端目标 ≤300ms 仍可达，但余量比功能 1 小 |
+
+## 10. 明确不做（YAGNI）
+
+- Apple TV / Mac 目标（FairPlay 路径）——只留接口，不实现
+- 多设备同投 / 多房间
+- HEVC 投送（先 H.264）
+- 录制功能（UxPlay 有 mp4 能力，暂不集成）
+- Android / iOS 客户端
+- macOS / Linux 客户端（协议层保持可移植，但不交付）

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 打包产物
+build/
+dist/
+*.spec.bak
+
+# 子模块（由 .gitmodules 跟踪）
+/vendor/uxplay/
+
+# 编辑器
+.idea/
+.vscode/
+
+# 运行期
+*.log
