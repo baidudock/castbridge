@@ -3219,6 +3219,7 @@ git commit -m "feat(sender): 新增 NTP 授时应答"
     - `BACKEND_NAMES = ("wgc", "dxgi", "gdi")`
   - `castbridge/sender/encoder.py`：
     - `ENCODER_CANDIDATES = ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")`
+    - `def parse_encoder_list(text: str) -> list[str]`（从 `ffmpeg -encoders` 的输出里挑出候选，保持候选顺序）
     - `def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]`（返回本机可用的候选，按候选顺序）
     - `@dataclass(frozen=True) class EncodeParams`：`width: int`、`height: int`、`fps: int`、`bitrate_kbps: int`、`encoder: str`
     - `def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]`（输出 `-f flv -` 的 FFmpeg 命令行）
@@ -3234,28 +3235,33 @@ from castbridge.sender.encoder import (
     EncodeParams,
     build_capture_command,
     build_encode_command,
+    parse_encoder_list,
+    probe_encoders,
 )
 
 
-def test_encoder_candidates_order_is_fixed():
+def test_encoder_candidates_order_is_fixed() -> None:
+    """候选编码器的顺序是固定的。"""
     assert ENCODER_CANDIDATES == ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")
 
 
-def test_build_encode_command_uses_zero_latency_flags():
+def test_build_encode_command_uses_zero_latency_flags() -> None:
+    """编码命令行要有低延迟参数、正确分辨率与码率，并输出 FLV 到管道。"""
     params = EncodeParams(
         width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_qsv"
     )
     command = build_encode_command(params)
     joined = " ".join(command)
     assert "-tune" in command and "zerolatency" in command
-    assert "bf" in command and "0" in command
-    assert command[-2:] == ["-f", "flv"]
+    assert "-bf" in command and "0" in command
+    assert command[-3:] == ["-f", "flv", "pipe:1"]
     assert "h264_qsv" in joined
     assert "1920x1080" in joined
     assert "15000k" in joined
 
 
-def test_build_encode_command_libx264_uses_preset():
+def test_build_encode_command_libx264_uses_preset() -> None:
+    """libx264 要用 ultrafast + zerolatency。"""
     params = EncodeParams(
         width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="libx264"
     )
@@ -3264,7 +3270,50 @@ def test_build_encode_command_libx264_uses_preset():
     assert "zerolatency" in command
 
 
-def test_build_capture_command_gdi_uses_gdigrab():
+def test_build_encode_command_nvenc_avoids_zerolatency() -> None:
+    """h264_nvenc 不认 zerolatency（FFmpeg 会直接报错退出），要用 p1 + ll。"""
+    params = EncodeParams(
+        width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="h264_nvenc"
+    )
+    command = build_encode_command(params)
+    assert "zerolatency" not in command
+    assert "p1" in command
+    assert "ll" in command
+
+
+def test_build_encode_command_rejects_unknown_encoder() -> None:
+    """未知编码器必须抛 ValueError，不能直接丢给 FFmpeg。"""
+    params = EncodeParams(
+        width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="h264_bogus"
+    )
+    try:
+        build_encode_command(params)
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_parse_encoder_list_matches_ffmpeg_output() -> None:
+    """要按 FFmpeg 的真实输出格式来匹配编码器名。"""
+    text = (
+        " Encoders:\n"
+        " V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n"
+        " V..... h264_qsv             H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+        " V..... libx264              libx264 H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+    )
+    assert parse_encoder_list(text) == ["h264_qsv", "h264_nvenc", "libx264"]
+
+
+def test_probe_encoders_returns_ordered_subset() -> None:
+    """探测结果只能是候选的子集，且保持候选顺序。"""
+    available = probe_encoders()
+    assert set(available) <= set(ENCODER_CANDIDATES)
+    order = [ENCODER_CANDIDATES.index(name) for name in available]
+    assert order == sorted(order)
+
+
+def test_build_capture_command_gdi_uses_gdigrab() -> None:
+    """GDI 采集要用 gdigrab 抓桌面。"""
     params = EncodeParams(
         width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
     )
@@ -3277,6 +3326,8 @@ def test_build_capture_command_gdi_uses_gdigrab():
 `tests/unit/test_capture.py`：
 
 ```python
+import inspect
+
 import pytest
 
 from castbridge.sender.capture import (
@@ -3288,11 +3339,13 @@ from castbridge.sender.capture import (
 )
 
 
-def test_backend_names_are_fixed():
+def test_backend_names_are_fixed() -> None:
+    """后端名称与降级顺序是固定的。"""
     assert BACKEND_NAMES == ("wgc", "dxgi", "gdi")
 
 
-def test_backend_instances_expose_interface():
+def test_backend_instances_expose_interface() -> None:
+    """三个后端都要实现统一接口。"""
     for factory in (WgcBackend, DxgiBackend, GdiBackend):
         backend = factory()
         assert backend.name in BACKEND_NAMES
@@ -3301,12 +3354,35 @@ def test_backend_instances_expose_interface():
         assert hasattr(backend, "stop")
 
 
-def test_select_backend_rejects_unknown_name():
+def test_select_backend_rejects_unknown_name() -> None:
+    """未知后端名必须抛 ValueError。"""
     try:
         select_backend("nope")
     except ValueError:
         return
     raise AssertionError("应当抛出 ValueError")
+
+
+def test_wgc_backend_matches_installed_windows_capture() -> None:
+    """WGC 后端用到的 windows-capture API 必须与已装版本对得上。"""
+    module = pytest.importorskip("windows_capture")
+    params = inspect.signature(module.WindowsCapture.__init__).parameters
+    assert "cursor_capture" in params, "windows-capture 2.x 用 cursor_capture"
+    assert "monitor_index" in params
+    for method in ("on_frame_arrived", "on_closed", "start_free_threaded"):
+        assert hasattr(module.WindowsCapture, method), method
+    assert not hasattr(module.Frame, "to_array"), "Frame 用 frame_buffer"
+
+
+def test_dxgi_backend_matches_installed_dxcam() -> None:
+    """DXGI 后端用到的 dxcam API 必须与已装版本对得上。"""
+    module = pytest.importorskip("dxcam")
+    params = inspect.signature(module.create).parameters
+    assert "device_idx" in params, "dxcam 0.3 用 device_idx"
+    assert "output_color" in params
+    from dxcam.types import ColorMode
+
+    assert "BGRA" in ColorMode.__args__
 ```
 
 > 注意：单元测试**不要**调用 `select_backend()`——它会真的拉起采集后端（GDI 还会启动 FFmpeg 子进程）。这里只构造后端对象检查接口。
@@ -3335,6 +3411,16 @@ LOGGER = get_logger(__name__)
 
 ENCODER_CANDIDATES = ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")
 
+# 各编码器的低延迟参数 —— 不能对所有编码器统一塞 -tune zerolatency：
+# h264_nvenc 只认 hq/ll/ull/lossless，填 zerolatency 会让 FFmpeg 直接报错退出；
+# h264_mf 根本没有 tune 选项。
+_LOW_LATENCY_FLAGS = {
+    "h264_qsv": ["-tune", "zerolatency"],
+    "h264_nvenc": ["-preset", "p1", "-tune", "ll"],
+    "h264_mf": [],
+    "libx264": ["-preset", "ultrafast", "-tune", "zerolatency"],
+}
+
 
 @dataclass(frozen=True)
 class EncodeParams:
@@ -3347,8 +3433,26 @@ class EncodeParams:
     encoder: str
 
 
+def parse_encoder_list(text: str) -> list[str]:
+    """从 `ffmpeg -encoders` 的输出里挑出可用的候选编码器，保持候选顺序。"""
+    available: list[str] = []
+    for name in ENCODER_CANDIDATES:
+        if name == "libx264":
+            # libx264 是几乎所有 FFmpeg 构建都带的兜底编码器，直接算可用
+            available.append(name)
+            continue
+        if f" {name} " in text:
+            available.append(name)
+    return available
+
+
 def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]:
-    """返回本机实际可用的编码器，按候选优先级排列。"""
+    """返回本机实际可用的编码器，按候选优先级排列。
+
+    注意：这里只能看出 FFmpeg **构建**支持哪些编码器，看不出显卡驱动是否真的
+    能用（例如本机 h264_nvenc 出现在 `-encoders` 里，但驱动版本不够，运行时会失败），
+    调用方要准备好回退。
+    """
     if shutil.which(ffmpeg) is None:
         LOGGER.warning("找不到 ffmpeg：%s", ffmpeg)
         return []
@@ -3363,18 +3467,13 @@ def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]:
     except (OSError, subprocess.SubprocessError):
         LOGGER.exception("调用 ffmpeg 失败")
         return []
-    available: list[str] = []
-    for name in ENCODER_CANDIDATES:
-        if name == "libx264":
-            available.append(name)
-            continue
-        if f" {name} " in result.stdout:
-            available.append(name)
-    return available
+    return parse_encoder_list(result.stdout)
 
 
 def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]:
     """构造把原始帧编码成 FLV(H.264) 的 FFmpeg 命令行。"""
+    if params.encoder not in ENCODER_CANDIDATES:
+        raise ValueError(f"未知编码器 {params.encoder!r}，候选：{ENCODER_CANDIDATES}")
     command = [
         ffmpeg,
         "-hide_banner",
@@ -3394,10 +3493,7 @@ def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[s
         "-c:v",
         params.encoder,
     ]
-    if params.encoder == "libx264":
-        command += ["-preset", "ultrafast", "-tune", "zerolatency"]
-    else:
-        command += ["-tune", "zerolatency"]
+    command += _LOW_LATENCY_FLAGS[params.encoder]
     command += [
         "-bf",
         "0",
@@ -3455,6 +3551,7 @@ GDI 走 FFmpeg 的 gdigrab 子进程。
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -3493,43 +3590,69 @@ class CaptureBackend(ABC):
 
 
 class WgcBackend(CaptureBackend):
-    """Windows Graphics Capture 后端。"""
+    """Windows Graphics Capture 后端。
+
+    windows-capture 2.x 的用法：构造 WindowsCapture → 注册 on_frame_arrived /
+    on_closed 回调 → start_free_threaded() 起线程。回调拿到的 Frame 里，
+    像素在 frame.frame_buffer（numpy 的 BGRA 数组）。
+    """
 
     name = "wgc"
 
     def __init__(self, monitor_index: int = 0) -> None:
+        """记录要采集的显示器序号。"""
         self.monitor_index = monitor_index
-        self._capturer = None
-        self._frame = None
-        self._event = None
+        self._capture = None
+        self._control = None
+        self._frame: CaptureFrame | None = None
+        self._lock = threading.Lock()
 
     def start(self) -> None:
-        from windows_capture import WindowsCapture, FrameProcessor
+        """启动 WGC 采集线程。"""
+        from windows_capture import WindowsCapture
 
-        self._capturer = WindowsCapture(
-            monitor_index=self.monitor_index, draw_cursor=True
+        capture = WindowsCapture(
+            cursor_capture=True, monitor_index=self.monitor_index
         )
-        self._processor = FrameProcessor(self._capturer)
-        self._event = self._processor.event
+
+        def on_frame_arrived(frame, capture_control) -> None:
+            # frame.frame_buffer 是映射内存的零拷贝视图，回调返回后就被释放，
+            # 所以必须立刻拷走。
+            buffer = frame.frame_buffer
+            with self._lock:
+                self._frame = CaptureFrame(
+                    width=frame.width,
+                    height=frame.height,
+                    timestamp_ms=int(time.monotonic() * 1000),
+                    pixels=buffer.tobytes(),
+                )
+
+        def on_closed() -> None:
+            return None
+
+        capture.on_frame_arrived(on_frame_arrived)
+        capture.on_closed(on_closed)
+        self._capture = capture
+        self._control = capture.start_free_threaded()
 
     def grab(self) -> CaptureFrame | None:
-        if self._processor is None:
-            return None
-        frame = self._processor.get_next()
-        if frame is None:
-            return None
-        array = frame.to_array(format="bgra")
-        return CaptureFrame(
-            width=array.shape[1],
-            height=array.shape[0],
-            timestamp_ms=int(time.monotonic() * 1000),
-            pixels=array.tobytes(),
-        )
+        """取最近一帧；没有新帧时返回 None。"""
+        with self._lock:
+            frame = self._frame
+            self._frame = None
+        return frame
 
     def stop(self) -> None:
-        self._capturer = None
-        self._processor = None
-        self._frame = None
+        """停止采集并释放资源。"""
+        if self._control is not None:
+            try:
+                self._control.stop()
+            except Exception:  # noqa: BLE001 - 释放失败不影响主流程
+                LOGGER.debug("停止 WGC 采集时出错", exc_info=True)
+        self._control = None
+        self._capture = None
+        with self._lock:
+            self._frame = None
 
 
 class DxgiBackend(CaptureBackend):
@@ -3538,13 +3661,19 @@ class DxgiBackend(CaptureBackend):
     name = "dxgi"
 
     def __init__(self, monitor_index: int = 0) -> None:
+        """记录要采集的显示器序号。"""
         self.monitor_index = monitor_index
         self._camera = None
 
     def start(self) -> None:
+        """启动 DXGI 桌面复制采集。"""
         import dxcam
 
-        self._camera = dxcam.create(device_id=0, output_idx=self.monitor_index)
+        # dxcam 0.3 的参数是 device_idx（不是 device_id），而且必须显式要 BGRA：
+        # 默认的 RGB 只有 3 字节/像素，而编码器输入按 BGRA 声明。
+        self._camera = dxcam.create(
+            device_idx=0, output_idx=self.monitor_index, output_color="BGRA"
+        )
 
     def grab(self) -> CaptureFrame | None:
         if self._camera is None:
@@ -3574,12 +3703,14 @@ class GdiBackend(CaptureBackend):
     name = "gdi"
 
     def __init__(self, width: int = 1920, height: int = 1080, fps: int = 60) -> None:
+        """记录采集分辨率与帧率。"""
         self.width = width
         self.height = height
         self.fps = fps
         self._process: subprocess.Popen[bytes] | None = None
 
     def start(self) -> None:
+        """拉起 FFmpeg gdigrab 子进程采集桌面。"""
         from castbridge.sender.encoder import EncodeParams, build_capture_command
 
         params = EncodeParams(
@@ -3633,7 +3764,7 @@ def select_backend(preferred: str | None = None) -> CaptureBackend:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
-Expected: PASS（7 passed）
+Expected: PASS（13 passed）
 
 - [ ] **Step 5: 提交**
 
