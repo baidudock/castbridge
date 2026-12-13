@@ -3825,6 +3825,7 @@ git commit -m "feat(sender): 新增采集后端三级降级与编码器探测"
 - Produces:
   - `@dataclass class FakeTvSession`：`video_frames: list[bytes]`（解开的明文帧）、`audio_frames: list[bytes]`、`setup_order: list[str]`、`headers: dict[str, str]`、`announced: bool`、`recorded: bool`
   - `class FakeAirPlayTv`：`__init__(host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32)`；属性 `port: int`、`session: FakeTvSession`；`async def start() -> None`；`async def stop() -> None`
+  - `def first_interleaved_channel(transport: str) -> int | None`（从 Transport 头里取出 interleaved 的第一个通道号）
 
 **行为约定**：
 1. 接受一次 RTSP `ANNOUNCE` → 回 `200 OK`，记录请求头
@@ -3845,7 +3846,8 @@ from castbridge.sender.protocol.seal import Sealer
 from tests.fake_tv.server import FakeAirPlayTv
 
 
-def test_fake_tv_records_setup_order():
+def test_fake_tv_records_setup_order() -> None:
+    """SETUP 的先后顺序要按视频/音频分别记下来。"""
     async def scenario():
         tv = FakeAirPlayTv()
         await tv.start()
@@ -3869,7 +3871,8 @@ def test_fake_tv_records_setup_order():
     assert asyncio.run(scenario()) == ["video", "audio"]
 
 
-def test_fake_tv_decrypts_sealed_frame():
+def test_fake_tv_decrypts_sealed_frame() -> None:
+    """视频通道的密文要能解开还原成明文。"""
     async def scenario():
         tv = FakeAirPlayTv()
         await tv.start()
@@ -3877,7 +3880,7 @@ def test_fake_tv_decrypts_sealed_frame():
             client = RtspClient("127.0.0.1", tv.port)
             await client.connect()
             await client.announce({}, b"")
-            await client.setup("rtsp://127.0.0.1/video", {})
+            await client.setup("rtsp://127.0.0.1/video", {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"})
             await client.record({}, b"")
             sealer = Sealer(b"k" * 32)
             await client.send_interleaved(0, sealer.seal_raw(b"\x01\x02\x03", 1))
@@ -3888,6 +3891,37 @@ def test_fake_tv_decrypts_sealed_frame():
             await tv.stop()
 
     assert asyncio.run(scenario()) == [b"\x01\x02\x03"]
+
+
+def test_fake_tv_routes_audio_channel() -> None:
+    """音频通道（interleaved=2）的帧要进 audio_frames，不能混进视频。"""
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            client = RtspClient("127.0.0.1", tv.port)
+            await client.connect()
+            await client.announce({}, b"")
+            await client.setup(
+                "rtsp://127.0.0.1/video",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+            )
+            await client.setup(
+                "rtsp://127.0.0.1/audio",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=2-3"},
+            )
+            sealer = Sealer(b"k" * 32)
+            await client.send_interleaved(0, sealer.seal_raw(b"\x01", 1))
+            await client.send_interleaved(2, sealer.seal_raw(b"\x02", 2))
+            await asyncio.sleep(0.1)
+            await client.close()
+            return tv.session
+        finally:
+            await tv.stop()
+
+    session = asyncio.run(scenario())
+    assert session.video_frames == [b"\x01"]
+    assert session.audio_frames == [b"\x02"]
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -3918,6 +3952,18 @@ from castbridge.sender.protocol.rtsp import RtspRequest
 from castbridge.sender.protocol.seal import SealedFrame, Sealer
 
 INTERLEAVED = 0x24
+DEFAULT_TRANSPORT = "RTP/AVP/TCP;unicast;interleaved=0-1"
+
+
+def first_interleaved_channel(transport: str) -> int | None:
+    """从 Transport 头里取出 interleaved 的第一个通道号，取不到返回 None。"""
+    for part in transport.split(";"):
+        key, _, value = part.strip().partition("=")
+        if key.strip().lower() == "interleaved":
+            first = value.split("-")[0].strip()
+            if first.isdigit():
+                return int(first)
+    return None
 
 
 @dataclass
@@ -3944,6 +3990,7 @@ class FakeAirPlayTv:
         self._server: asyncio.AbstractServer | None = None
         self._sealer = Sealer(sealer_key)
         self._tasks: list[asyncio.Task[None]] = []
+        self._channel_kind: dict[int, str] = {}
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle, self.host, self.port)
@@ -3972,12 +4019,13 @@ class FakeAirPlayTv:
                     if buffer[0] == INTERLEAVED:
                         if len(buffer) < 4:
                             break
+                        channel = buffer[1]
                         length = struct.unpack_from(">H", buffer, 2)[0]
                         if len(buffer) < 4 + length:
                             break
                         payload = bytes(buffer[4 : 4 + length])
                         del buffer[: 4 + length]
-                        self._on_interleaved(payload)
+                        self._on_interleaved(channel, payload)
                         continue
 
                     index = buffer.find(b"\r\n\r\n")
@@ -4007,12 +4055,20 @@ class FakeAirPlayTv:
         finally:
             writer.close()
 
-    def _on_interleaved(self, payload: bytes) -> None:
+    def _on_interleaved(self, channel: int, payload: bytes) -> None:
+        """解开一帧密文，按通道分到视频或音频列表。"""
+        kind = self._channel_kind.get(channel)
+        if kind is None:
+            return
         try:
             sealed = SealedFrame.from_bytes(payload)
-            self.session.video_frames.append(self._sealer.open(sealed))
+            plain = self._sealer.open(sealed)
         except Exception:  # noqa: BLE001 - 解不开就当噪声丢弃
             return
+        if kind == "audio":
+            self.session.audio_frames.append(plain)
+        else:
+            self.session.video_frames.append(plain)
 
     async def _dispatch(
         self, request: RtspRequest, writer: asyncio.StreamWriter
@@ -4025,12 +4081,16 @@ class FakeAirPlayTv:
         elif request.method == "SETUP":
             kind = "audio" if "audio" in request.url.lower() else "video"
             self.session.setup_order.append(kind)
+            transport = request.headers.get("transport", "")
+            channel = first_interleaved_channel(transport)
+            if channel is not None:
+                self._channel_kind[channel] = kind
             await self._reply(
                 writer,
                 200,
                 "OK",
                 cseq,
-                extra={"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+                extra={"Transport": transport or DEFAULT_TRANSPORT},
             )
         elif request.method == "RECORD":
             self.session.recorded = True
@@ -4057,7 +4117,7 @@ class FakeAirPlayTv:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_fake_tv.py -q`
-Expected: PASS（2 passed）
+Expected: PASS（3 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -4086,7 +4146,10 @@ git commit -m "test(sender): 新增假电视桩用于协议链路验证"
 `tests/integration/test_end_to_end.py`：
 
 ```python
+from __future__ import annotations
+
 import asyncio
+from pathlib import Path
 
 from castbridge.core.config import Settings
 from castbridge.core.discovery import parse_txt_record
@@ -4095,7 +4158,8 @@ from castbridge.sender.session import MirrorSession
 from tests.fake_tv.server import FakeAirPlayTv
 
 
-def test_session_sends_frames_to_fake_tv():
+def test_session_sends_frames_to_fake_tv() -> None:
+    """端到端：会话要能把帧送到假电视并被解开。"""
     async def scenario():
         tv = FakeAirPlayTv()
         await tv.start()
@@ -4123,12 +4187,50 @@ def test_session_sends_frames_to_fake_tv():
     assert session.video_frames == [b"\xaa\xbb\xcc"] * 3
 
 
-def test_probe_shape_follows_setup_order():
+def test_session_counters_are_strictly_monotonic() -> None:
+    """每帧的计数器必须严格递增且不复用 —— 这是 nonce 唯一性的前提。"""
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            receiver = parse_txt_record(
+                "假电视", "127.0.0.1", tv.port, {"features": "1"}
+            )
+            session = MirrorSession(
+                receiver=receiver,
+                settings=Settings(fps=60, include_audio=False),
+                sealer=Sealer(b"k" * 32),
+            )
+            await session.setup()
+            counters = [await session.send_frame(b"\xaa") for _ in range(3)]
+            await session.stop()
+            return counters
+        finally:
+            await tv.stop()
+
+    counters = asyncio.run(scenario())
+    assert len(set(counters)) == len(counters), "计数器不能复用"
+    assert counters == sorted(counters), "计数器必须严格递增"
+    assert counters[1] - counters[0] == 1
+
+
+def test_probe_shape_follows_setup_order() -> None:
+    """SETUP 顺序要能映射成形态名。"""
     from castbridge.sender.probe import choose_shape
 
     assert choose_shape(["video", "audio"]) == "video-first"
     assert choose_shape(["audio", "video"]) == "audio-first"
     assert choose_shape([]) == "video-first"
+
+
+def test_probe_shape_roundtrip(tmp_path: Path) -> None:
+    """记住的形态要能存下来再读回来。"""
+    from castbridge.sender.probe import load_shape, save_shape
+
+    path = tmp_path / "shape.json"
+    assert load_shape(path) is None
+    save_shape(path, "audio-first")
+    assert load_shape(path) == "audio-first"
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -4198,6 +4300,7 @@ from dataclasses import dataclass
 from castbridge.core.config import Settings
 from castbridge.core.discovery import AirPlayReceiver
 from castbridge.core.logging import get_logger
+from castbridge.sender.protocol.plist import dumps
 from castbridge.sender.protocol.rtsp import RtspClient
 from castbridge.sender.protocol.seal import Sealer
 
@@ -4244,7 +4347,19 @@ class MirrorSession:
                 "x-apple-client-name": "CastBridge",
                 "x-apple-client-id": self.settings.device_name,
             },
-            b"",
+            # ANNOUNCE 正文必须是真的二进制 plist —— Content-Type 声明的是
+            # application/x-apple-binary-plist，空正文会让电视直接拒绝这次会话。
+            dumps(
+                {
+                    "deviceID": self.settings.device_name,
+                    "model": self.settings.device_name,
+                    "srcvers": "170.16",
+                    "vv": 1,
+                    "sessionID": 1,
+                    "location": 0,
+                    "source-version": 1,
+                }
+            ),
         )
         await self.client.setup(
             f"rtsp://{self.receiver.address}/video",
@@ -4263,14 +4378,24 @@ class MirrorSession:
             )
         await self.client.record({"Range": "npt=0.000-"}, b"")
 
-    async def send_frame(self, payload: bytes) -> int:
-        """密封并推送一帧，返回本次使用的计数器。"""
+    def _next_sealed(self, payload: bytes) -> tuple[int, bytes]:
+        """用当前计数器密封一帧并推进计数器，返回 (计数器, 密封后的字节)。
+
+        计数器必须严格单调递增且不得回绕 —— 同一密钥下重复用同一个计数器，会让
+        两次密封产出完全相同的密文，构成 two-time-pad 泄露。
+        """
         counter = self._counter
         self._counter += 1
-        await self.client.send_interleaved(0, self.sealer.seal_raw(payload, counter))
+        return counter, self.sealer.seal_raw(payload, counter)
+
+    async def send_frame(self, payload: bytes) -> int:
+        """密封并推送一帧，返回本次使用的计数器。"""
+        counter, sealed = self._next_sealed(payload)
+        await self.client.send_interleaved(0, sealed)
         return counter
 
     async def stop(self) -> None:
+        """结束会话并关闭连接。"""
         self._stop.set()
         await self.client.close()
 
@@ -4282,14 +4407,14 @@ class MirrorSession:
         frames = 0
         total_bytes = 0
         reason = "完成"
-        await self.setup()
         try:
+            # setup 也要在 try 里：握手失败时不能把连接漏在外面
+            await self.setup()
             while not self._stop.is_set():
                 if max_frames is not None and frames >= max_frames:
                     reason = "达到 max_frames"
                     break
-                sealed = self.sealer.seal_raw(frame_payload, self._counter)
-                self._counter += 1
+                _counter, sealed = self._next_sealed(frame_payload)
                 await self.client.send_interleaved(0, sealed)
                 frames += 1
                 total_bytes += len(sealed)
@@ -4313,7 +4438,7 @@ class MirrorSession:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/integration/test_end_to_end.py -q`
-Expected: PASS（2 passed）
+Expected: PASS（4 passed）
 
 - [ ] **Step 5: 提交**
 
