@@ -2971,6 +2971,8 @@ git commit -m "feat(sender): 新增 RTSP 会话客户端"
 import socket
 import struct
 
+import pytest
+
 from castbridge.sender.timing.ntp import (
     NTP_EPOCH_OFFSET,
     NtpResponder,
@@ -3073,6 +3075,22 @@ def test_responder_answers_over_udp() -> None:
     assert len(data) == 48
     assert data[0] & 0x07 == 4  # Mode = 4 (server)
     assert struct.unpack_from(">Q", data, 24)[0] == 0x11223344
+
+
+def test_responder_start_raises_when_ports_are_taken() -> None:
+    """端口全被占用时 start() 必须抛 RuntimeError，不能静默吞掉绑定失败。
+
+    少了这条用例，把 start() 里那段抛错的代码删掉，测试仍然会全绿。
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        port = int(blocker.getsockname()[1])
+        responder = NtpResponder(host="127.0.0.1", port=port, port_count=1)
+        with pytest.raises(RuntimeError):
+            responder.start()
+        # 绑定失败后不能自称在运行，也不能虚报应答计数
+        assert responder._running is False
+        assert responder.answered == 0
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -3212,7 +3230,7 @@ class NtpResponder:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_ntp.py -q`
-Expected: PASS（9 passed）
+Expected: PASS（10 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -3245,7 +3263,7 @@ git commit -m "feat(sender): 新增 NTP 授时应答"
   - `castbridge/sender/encoder.py`：
     - `ENCODER_CANDIDATES = ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")`
     - `def parse_encoder_list(text: str) -> list[str]`（从 `ffmpeg -encoders` 的输出里挑出候选，保持候选顺序）
-    - `def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]`（返回本机可用的候选，按候选顺序）
+    - `def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]`（返回本机**真正能跑起来**的候选，按候选顺序；只按 `ffmpeg -encoders` 过滤会漏掉驱动层不可用的，因此对每个候选真实编码一帧再剔除）
     - `@dataclass(frozen=True) class EncodeParams`：`width: int`、`height: int`、`fps: int`、`bitrate_kbps: int`、`encoder: str`
     - `def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]`（输出 `-f flv -` 的 FFmpeg 命令行）
     - `def build_capture_command(params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg") -> list[str]`
@@ -3255,6 +3273,10 @@ git commit -m "feat(sender): 新增 NTP 授时应答"
 `tests/unit/test_encoder.py`：
 
 ```python
+import subprocess
+
+import pytest
+
 from castbridge.sender.encoder import (
     ENCODER_CANDIDATES,
     EncodeParams,
@@ -3346,6 +3368,55 @@ def test_build_capture_command_gdi_uses_gdigrab() -> None:
     joined = " ".join(command)
     assert "gdigrab" in joined
     assert "desktop" in joined
+
+
+def test_build_capture_command_gdi_pins_video_size() -> None:
+    """GDI 采集必须钉死帧尺寸，否则 gdigrab 会按整个虚拟桌面输出，帧长对不上。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi")
+    assert "-video_size" in command
+    assert "1920x1080" in command
+    # -video_size 是 gdigrab 的输入选项，必须排在 -i 之前
+    assert command.index("-video_size") < command.index("-i")
+
+
+def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只看 FFmpeg 构建会漏掉驱动层面的不可用，探测必须真的启动一次编码器。"""
+    listing = (
+        " Encoders:\n"
+        " V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n"
+        " V..... h264_qsv             H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+        " V..... h264_mf              Media Foundation H.264 encoder (codec h264)\n"
+    )
+    probed: list[str] = []
+
+    def fake_run(
+        command: list[str],
+        timeout: int = 20,
+        input_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "-encoders" in command:
+            return subprocess.CompletedProcess(command, 0, listing.encode("utf-8"), b"")
+        encoder = command[command.index("-c:v") + 1]
+        probed.append(encoder)
+        code = 1 if encoder == "h264_nvenc" else 0
+        return subprocess.CompletedProcess(command, code, b"", b"")
+
+    monkeypatch.setattr("castbridge.sender.encoder._run_ffmpeg", fake_run)
+    assert probe_encoders() == ["h264_qsv", "h264_mf", "libx264"]
+    assert probed == list(ENCODER_CANDIDATES)
+
+
+def test_probe_encoders_returns_empty_without_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """找不到 ffmpeg 时返回空列表。"""
+    monkeypatch.setattr("castbridge.sender.encoder.shutil.which", lambda name: None)
+    assert probe_encoders() == []
 ```
 
 `tests/unit/test_capture.py`：
@@ -3491,7 +3562,7 @@ class EncodeParams:
 
 
 def parse_encoder_list(text: str) -> list[str]:
-    """从 `ffmpeg -encoders` 的输出里挑出可用的候选编码器，保持候选顺序。"""
+    """从 `ffmpeg -encoders` 的输出里挑出构建里有的候选编码器，保持候选顺序。"""
     available: list[str] = []
     for name in ENCODER_CANDIDATES:
         if name == "libx264":
@@ -3504,27 +3575,78 @@ def parse_encoder_list(text: str) -> list[str]:
 
 
 def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]:
-    """返回本机实际可用的编码器，按候选优先级排列。
+    """返回本机**真正能跑起来**的候选编码器，按候选优先级排列。
 
-    注意：这里只能看出 FFmpeg **构建**支持哪些编码器，看不出显卡驱动是否真的
-    能用（例如本机 h264_nvenc 出现在 `-encoders` 里，但驱动版本不够，运行时会失败），
-    调用方要准备好回退。
+    只看 `ffmpeg -encoders` 只能看出 FFmpeg **构建**支持哪些编码器，看不出显卡驱动
+    是否真的能用（例如本机 h264_nvenc 出现在 `-encoders` 里，但驱动版本不够，运行期
+    必然失败）。所以这里对每个候选都真实编码一帧，失败的直接剔除。
     """
     if shutil.which(ffmpeg) is None:
         LOGGER.warning("找不到 ffmpeg：%s", ffmpeg)
         return []
     try:
-        result = subprocess.run(
-            [ffmpeg, "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        result = _run_ffmpeg([ffmpeg, "-hide_banner", "-encoders"])
     except (OSError, subprocess.SubprocessError):
         LOGGER.exception("调用 ffmpeg 失败")
         return []
-    return parse_encoder_list(result.stdout)
+    candidates = parse_encoder_list(result.stdout.decode("utf-8", "replace"))
+    return [name for name in candidates if _encoder_can_start(ffmpeg, name)]
+
+
+def _run_ffmpeg(
+    command: list[str], timeout: int = 20, input_bytes: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """执行一条 FFmpeg 命令并返回结果。
+
+    走字节模式：要往 stdin 喂原始像素时，文本模式会拒绝 bytes 输入。
+    """
+    return subprocess.run(
+        command,
+        input=input_bytes,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _encoder_can_start(ffmpeg: str, encoder: str) -> bool:
+    """真实编码一帧，判断该编码器在这台机器上是否真的可用。
+
+    用 rawvideo 喂一帧 64x64 的黑图，不依赖 lavfi 滤镜，任何 FFmpeg 构建都跑得起来。
+    """
+    frame = b"\x00" * (64 * 64 * 4)
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-s",
+        "64x64",
+        "-r",
+        "1",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        result = _run_ffmpeg(command, input_bytes=frame)
+    except (OSError, subprocess.SubprocessError):
+        LOGGER.debug("编码器 %s 启动失败", encoder, exc_info=True)
+        return False
+    if result.returncode != 0:
+        LOGGER.info("编码器 %s 在本机不可用（运行期失败）", encoder)
+        return False
+    return True
 
 
 def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]:
@@ -3586,6 +3708,10 @@ def build_capture_command(
         "gdigrab",
         "-framerate",
         str(params.fps),
+        # 必须钉死帧尺寸：gdigrab 默认输出整个虚拟桌面（本机是 3840x1080），
+        # 而 GdiBackend.grab() 按 width*height*4 读固定长度，尺寸对不上就永久错位。
+        "-video_size",
+        f"{params.width}x{params.height}",
         "-i",
         "desktop",
         "-pix_fmt",
@@ -3827,7 +3953,7 @@ def select_backend(preferred: str | None = None) -> CaptureBackend:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
-Expected: PASS（14 passed）
+Expected: PASS（17 passed）
 
 - [ ] **Step 5: 提交**
 
