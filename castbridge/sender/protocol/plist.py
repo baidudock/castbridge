@@ -143,8 +143,8 @@ def dumps(obj: object) -> bytes:
             out += body
 
     table = bytearray()
-    # 偏移表宽度由**最大偏移值**决定，而不是对象数量：40 个短键的对象表
-    # 也可能超过 256 字节，按对象数算会截断成 1 字节并抛 OverflowError。
+    # 偏移表宽度按偏移表自身的起点（8 + 对象区长度）算，而不是按对象数量：
+    # 40 个短键的对象表也可能超过 256 字节，按对象数算会截断成 1 字节并抛 OverflowError。
     offset_size = _count_to_size(8 + len(out))
     for offset in offsets:
         table += offset.to_bytes(offset_size, "big")
