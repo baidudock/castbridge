@@ -438,6 +438,8 @@ git commit -m "feat(core): 新增结构化日志与管线时延统计"
   - `@dataclass class Settings`：`device_name: str = "CastBridge"`、`resolution: str = "1080p"`、`fps: int = 60`、`bitrate_kbps: int = 15000`、`latency_profile: str = "normal"`（`low`/`normal`/`smooth`）、`include_audio: bool = True`、`log_level: str = "INFO"`、`log_to_file: bool = True`
   - `@dataclass class Pairing`：`device_id: str`、`name: str`、`address: str`、`credentials: dict[str, str]`（pyatv 序列化后的凭据字符串及其元数据）
   - `class ConfigStore`：`__init__(root: Path | None = None)`（默认 `%APPDATA%/CastBridge`）；属性 `settings_path: Path`、`pairings_path: Path`；方法 `load() -> Settings`、`save(settings: Settings) -> None`、`load_pairings() -> dict[str, Pairing]`、`save_pairing(pairing: Pairing) -> None`、`remove_pairing(device_id: str) -> None`
+  - `default_root() -> Path`：返回 `%APPDATA%/CastBridge`（无 `APPDATA` 时退回用户主目录）
+  - 行为约定：`load()` / `load_pairings()` 在文件缺失、JSON 非法或顶层结构不是对象时回退到默认值；`save_pairing()` / `remove_pairing()` 在配对文件已存在但无法解析时抛 `ValueError`，拒绝覆盖以免丢失其它设备的凭据；所有写盘都是「先写 `.tmp` 再 `os.replace`」的原子替换。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -445,18 +447,24 @@ git commit -m "feat(core): 新增结构化日志与管线时延统计"
 
 ```python
 import json
+import os
+from pathlib import Path
 
-from castbridge.core.config import ConfigStore, Pairing, Settings
+import pytest
+
+from castbridge.core.config import ConfigStore, Pairing, Settings, default_root
 
 
-def test_defaults_when_missing(tmp_path):
+def test_defaults_when_missing(tmp_path: Path) -> None:
+    """配置文件不存在时返回默认设置。"""
     store = ConfigStore(tmp_path)
     settings = store.load()
     assert settings.resolution == "1080p"
     assert settings.fps == 60
 
 
-def test_save_and_load_roundtrip(tmp_path):
+def test_save_and_load_roundtrip(tmp_path: Path) -> None:
+    """保存后能读回同样的设置。"""
     store = ConfigStore(tmp_path)
     settings = Settings(device_name="客厅", fps=30)
     store.save(settings)
@@ -464,7 +472,8 @@ def test_save_and_load_roundtrip(tmp_path):
     assert store.load().fps == 30
 
 
-def test_pairing_persisted_and_removed(tmp_path):
+def test_pairing_persisted_and_removed(tmp_path: Path) -> None:
+    """配对凭据可以写入、读回并删除。"""
     store = ConfigStore(tmp_path)
     pairing = Pairing(
         device_id="AA:BB:CC:DD:EE:FF",
@@ -479,11 +488,104 @@ def test_pairing_persisted_and_removed(tmp_path):
     assert store.load_pairings() == {}
 
 
-def test_settings_file_is_json(tmp_path):
+def test_settings_file_is_json(tmp_path: Path) -> None:
+    """settings.json 必须是可解析的 JSON。"""
     store = ConfigStore(tmp_path)
     store.save(Settings())
     data = json.loads(store.settings_path.read_text(encoding="utf-8"))
     assert data["fps"] == 60
+
+
+def test_pairing_credentials_roundtrip(tmp_path: Path) -> None:
+    """凭据内容与地址必须能原样读回。"""
+    store = ConfigStore(tmp_path)
+    store.save_pairing(
+        Pairing(
+            device_id="AA:BB:CC:DD:EE:FF",
+            name="客厅电视",
+            address="192.168.1.50",
+            credentials={"payload": "opaque"},
+        )
+    )
+    loaded = store.load_pairings()["AA:BB:CC:DD:EE:FF"]
+    assert loaded.credentials == {"payload": "opaque"}
+    assert loaded.address == "192.168.1.50"
+
+
+def test_saving_second_pairing_keeps_first(tmp_path: Path) -> None:
+    """新增第二条配对不能覆盖掉第一条。"""
+    store = ConfigStore(tmp_path)
+    store.save_pairing(Pairing(device_id="A", name="一号", address="10.0.0.1"))
+    store.save_pairing(Pairing(device_id="B", name="二号", address="10.0.0.2"))
+    assert set(store.load_pairings()) == {"A", "B"}
+
+
+def test_remove_unknown_pairing_is_noop(tmp_path: Path) -> None:
+    """删除不存在的设备不应影响已有配对。"""
+    store = ConfigStore(tmp_path)
+    store.save_pairing(Pairing(device_id="A", name="一号", address="10.0.0.1"))
+    store.remove_pairing("不存在")
+    assert set(store.load_pairings()) == {"A"}
+
+
+def test_structurally_invalid_json_falls_back(tmp_path: Path) -> None:
+    """JSON 语法合法但结构不是对象时，也必须回退而不是抛异常。"""
+    store = ConfigStore(tmp_path)
+    store.root.mkdir(parents=True, exist_ok=True)
+    store.settings_path.write_text("[]", encoding="utf-8")
+    store.pairings_path.write_text('"不是对象"', encoding="utf-8")
+    assert store.load() == Settings()
+    assert store.load_pairings() == {}
+
+
+def test_corrupt_files_fall_back(tmp_path: Path) -> None:
+    """文件内容损坏时回退到默认值而不是抛异常。"""
+    store = ConfigStore(tmp_path)
+    store.root.mkdir(parents=True, exist_ok=True)
+    store.settings_path.write_text("{不是合法 JSON", encoding="utf-8")
+    store.pairings_path.write_text("{不是合法 JSON", encoding="utf-8")
+    assert store.load() == Settings()
+    assert store.load_pairings() == {}
+
+
+def test_pairing_entry_not_object_is_skipped(tmp_path: Path) -> None:
+    """配对文件中非对象的条目应被跳过，其余照常读出。"""
+    store = ConfigStore(tmp_path)
+    store.root.mkdir(parents=True, exist_ok=True)
+    store.pairings_path.write_text(
+        json.dumps({"A": {"name": "一号", "address": "10.0.0.1"}, "B": "坏数据"}),
+        encoding="utf-8",
+    )
+    loaded = store.load_pairings()
+    assert set(loaded) == {"A"}
+    assert loaded["A"].name == "一号"
+
+
+def test_save_pairing_refuses_to_overwrite_corrupt_file(tmp_path: Path) -> None:
+    """配对文件损坏时写入必须报错，不能把其它设备的凭据清空。"""
+    store = ConfigStore(tmp_path)
+    store.root.mkdir(parents=True, exist_ok=True)
+    original = "{不是合法 JSON"
+    store.pairings_path.write_text(original, encoding="utf-8")
+    with pytest.raises(ValueError):
+        store.save_pairing(Pairing(device_id="A", name="一号", address="10.0.0.1"))
+    assert store.pairings_path.read_text(encoding="utf-8") == original
+
+
+def test_default_root_uses_appdata() -> None:
+    """默认根目录是 %APPDATA%/CastBridge。"""
+    expected = Path(os.environ.get("APPDATA") or str(Path.home())) / "CastBridge"
+    assert default_root() == expected
+
+
+def test_unknown_keys_are_ignored(tmp_path: Path) -> None:
+    """未知的配置键应被忽略，不能让加载失败。"""
+    store = ConfigStore(tmp_path)
+    store.root.mkdir(parents=True, exist_ok=True)
+    store.settings_path.write_text(
+        json.dumps({"fps": 30, "未来字段": "x"}), encoding="utf-8"
+    )
+    assert store.load().fps == 30
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -502,7 +604,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
@@ -531,6 +633,7 @@ class Pairing:
 
 
 def default_root() -> Path:
+    """返回默认配置根目录，即 ``%APPDATA%/CastBridge``。"""
     base = os.environ.get("APPDATA") or str(Path.home())
     return Path(base) / "CastBridge"
 
@@ -539,75 +642,97 @@ class ConfigStore:
     """读写 settings.json 与 pairings.json。"""
 
     def __init__(self, root: Path | None = None) -> None:
+        """初始化存储目录；未指定时使用默认根目录。"""
         self.root = Path(root) if root is not None else default_root()
         self.settings_path = self.root / "settings.json"
         self.pairings_path = self.root / "pairings.json"
 
     def load(self) -> Settings:
+        """读取用户设置；文件缺失或损坏时返回默认设置。"""
         if not self.settings_path.exists():
             return Settings()
         try:
             data = json.loads(self.settings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return Settings()
-        known = {f for f in Settings.__dataclass_fields__}
+        if not isinstance(data, dict):
+            return Settings()
+        known = {f.name for f in fields(Settings)}
         return Settings(**{k: v for k, v in data.items() if k in known})
 
     def save(self, settings: Settings) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.settings_path.write_text(
-            json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        """将用户设置写入 settings.json。"""
+        self._write_json(self.settings_path, asdict(settings))
 
     def load_pairings(self) -> dict[str, Pairing]:
+        """读取全部配对凭据；文件缺失或损坏时返回空字典。"""
+        pairings = self._read_pairings()
+        return {} if pairings is None else pairings
+
+    def save_pairing(self, pairing: Pairing) -> None:
+        """写入或更新一条配对凭据。
+
+        配对文件已存在但无法解析时抛出 :class:`ValueError`，避免用空集合
+        覆盖掉其它设备已经保存的凭据。
+        """
+        pairings = self._read_pairings()
+        if pairings is None:
+            raise ValueError(f"配对文件已损坏，拒绝覆盖：{self.pairings_path}")
+        pairings[pairing.device_id] = pairing
+        self._write_pairings(pairings)
+
+    def remove_pairing(self, device_id: str) -> None:
+        """删除指定设备的配对凭据；该设备不存在时不做任何事。"""
+        pairings = self._read_pairings()
+        if pairings is None:
+            raise ValueError(f"配对文件已损坏，拒绝覆盖：{self.pairings_path}")
+        if device_id in pairings:
+            del pairings[device_id]
+            self._write_pairings(pairings)
+
+    def _read_pairings(self) -> dict[str, Pairing] | None:
+        """读取已保存的配对；文件缺失返回空字典，损坏返回 ``None``。"""
         if not self.pairings_path.exists():
             return {}
         try:
             data = json.loads(self.pairings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {}
+            return None
+        if not isinstance(data, dict):
+            return None
         out: dict[str, Pairing] = {}
         for device_id, item in data.items():
+            if not isinstance(item, dict):
+                continue
+            credentials = item.get("credentials", {})
             out[device_id] = Pairing(
                 device_id=device_id,
                 name=item.get("name", device_id),
                 address=item.get("address", ""),
-                credentials=item.get("credentials", {}),
+                credentials=credentials if isinstance(credentials, dict) else {},
             )
         return out
 
-    def save_pairing(self, pairing: Pairing) -> None:
-        pairings = self.load_pairings()
-        pairings[pairing.device_id] = pairing
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.pairings_path.write_text(
-            json.dumps(
-                {k: asdict(v) for k, v in pairings.items()},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+    def _write_pairings(self, pairings: dict[str, Pairing]) -> None:
+        """把配对集合写回 pairings.json。"""
+        self._write_json(
+            self.pairings_path, {k: asdict(v) for k, v in pairings.items()}
         )
 
-    def remove_pairing(self, device_id: str) -> None:
-        pairings = self.load_pairings()
-        if device_id in pairings:
-            del pairings[device_id]
-            self.root.mkdir(parents=True, exist_ok=True)
-            self.pairings_path.write_text(
-                json.dumps(
-                    {k: asdict(v) for k, v in pairings.items()},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
+    def _write_json(self, path: Path, payload: object) -> None:
+        """把对象以 JSON 原子地写入指定路径：先写临时文件再整体替换。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(path.name + ".tmp")
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp_path, path)
 ```
 
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_config.py -q`
-Expected: PASS（4 passed）
+Expected: PASS（13 passed）
 
 - [ ] **Step 5: 提交**
 
