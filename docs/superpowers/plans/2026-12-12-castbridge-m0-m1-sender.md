@@ -2383,6 +2383,14 @@ def test_dumps_matches_plistlib_byte_for_byte() -> None:
     for payload in payloads:
         expected = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY, sort_keys=False)
         assert dumps(payload) == expected, payload
+
+
+def test_dumps_folds_equal_scalars_like_plistlib() -> None:
+    """等值但不同实例的标量要按 (类型, 值) 折叠，与标准库一致。"""
+    payload = {"a": "dup", "b": "".join(["d", "u", "p"])}
+    expected = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    assert dumps(payload) == expected
+    assert loads(dumps(payload)) == payload
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2466,13 +2474,24 @@ def _encode_scalar(item: object) -> bytes:
     raise TypeError(f"不支持的 plist 类型：{type(item)!r}")
 
 
+def _key(item: object) -> object:
+    """对象登记键：标量按 (类型, 值) 折叠，容器按对象身份去重。
+
+    与标准库 plistlib 的规则一致（`plistlib._scalars` + `(type, value)` 键）。
+    否则等值但不同实例的标量会让我们的输出与 plistlib 分叉。
+    """
+    if isinstance(item, (bool, int, float, str, bytes)):
+        return (type(item), item)
+    return id(item)
+
+
 def dumps(obj: object) -> bytes:
     """把对象序列化为二进制 plist。"""
     flat: list[object] = []
-    index_map: dict[int, int] = {}
+    index_map: dict[object, int] = {}
 
     def register(item: object) -> None:
-        key = id(item)
+        key = _key(item)
         if key not in index_map:
             index_map[key] = len(flat)
             flat.append(item)
@@ -2518,13 +2537,13 @@ def dumps(obj: object) -> bytes:
         if isinstance(item, (list, tuple)):
             out += _size_bytes(0xA0, len(item))
             for element in item:
-                out += index_map[id(element)].to_bytes(ref_size, "big")
+                out += index_map[_key(element)].to_bytes(ref_size, "big")
         elif isinstance(item, dict):
             out += _size_bytes(0xD0, len(item))
             for key in item.keys():
-                out += index_map[id(key)].to_bytes(ref_size, "big")
+                out += index_map[_key(key)].to_bytes(ref_size, "big")
             for value in item.values():
-                out += index_map[id(value)].to_bytes(ref_size, "big")
+                out += index_map[_key(value)].to_bytes(ref_size, "big")
         else:
             out += body
 
@@ -2556,7 +2575,7 @@ def loads(data: bytes) -> object:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_plist.py -q`
-Expected: PASS（11 passed）
+Expected: PASS（12 passed）
 
 - [ ] **Step 5: 提交**
 
