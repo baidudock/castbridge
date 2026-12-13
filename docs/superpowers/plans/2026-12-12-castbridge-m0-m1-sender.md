@@ -150,7 +150,7 @@ __version__ = "0.1.0"
 
 ```toml
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -224,7 +224,7 @@ jobs:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_package.py -q`
-Expected: PASS（2 passed）
+Expected: PASS（6 passed）
 
 再跑一次全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: PASS
 
