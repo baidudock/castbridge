@@ -248,45 +248,77 @@ git commit -m "feat(core): 初始化仓库骨架、打包元数据与 CI"
 - Produces:
   - `setup_logging(level: str = "INFO", logfile: Path | None = None) -> None`
   - `get_logger(name: str) -> logging.Logger`
-  - `class LatencyTracker`：`add(stage: str, ms: float)`、`snapshot() -> dict[str, float]`、`report() -> str`、`reset() -> None`；每个 stage 记录中位数与 p95
+  - `class LatencyTracker`：`add(stage: str, ms: float)`、`snapshot() -> dict[str, dict[str, float]]`（每个 stage 返回 `count`/`median`/`p95`/`max`）、`report() -> str`、`reset() -> None`；每个 stage 记录中位数与 p95
 
 - [ ] **Step 1: 写失败测试**
 
 `tests/unit/test_logging.py`：
 
 ```python
+import logging
+from pathlib import Path
+
 from castbridge.core.logging import LatencyTracker, get_logger, setup_logging
 
 
-def test_tracker_reports_median_and_p95():
+def test_tracker_reports_median_and_p95() -> None:
+    """四个样本时 p95 必须钉死为 40.0，只断言「不小于中位数」等于没测。"""
     tracker = LatencyTracker()
     for value in (10.0, 20.0, 30.0, 40.0):
         tracker.add("capture", value)
     snapshot = tracker.snapshot()
     assert snapshot["capture"]["count"] == 4
     assert snapshot["capture"]["median"] == 25.0
-    assert snapshot["capture"]["p95"] >= snapshot["capture"]["median"]
+    assert snapshot["capture"]["p95"] == 40.0
+    assert snapshot["capture"]["max"] == 40.0
 
 
-def test_tracker_reset_clears_stages():
+def test_tracker_p95_is_not_always_max() -> None:
+    """二十个样本时 p95 必须小于最大值，证明用的是分位数公式而非 max。"""
+    tracker = LatencyTracker()
+    for value in range(1, 21):
+        tracker.add("capture", float(value))
+    snapshot = tracker.snapshot()
+    assert snapshot["capture"]["median"] == 10.5
+    assert snapshot["capture"]["p95"] == 19.0
+    assert snapshot["capture"]["p95"] < snapshot["capture"]["max"]
+
+
+def test_tracker_reset_clears_stages() -> None:
+    """reset() 应清空所有阶段。"""
     tracker = LatencyTracker()
     tracker.add("capture", 1.0)
     tracker.reset()
     assert tracker.snapshot() == {}
 
 
-def test_report_mentions_stage():
+def test_report_mentions_stage() -> None:
+    """report() 的 JSON 文本里应出现阶段名。"""
     tracker = LatencyTracker()
     tracker.add("encode", 7.5)
     assert "encode" in tracker.report()
 
 
-def test_setup_logging_writes_file(tmp_path):
+def test_setup_logging_writes_file(tmp_path: Path) -> None:
+    """指定日志文件后，日志内容应写入该文件。"""
     logfile = tmp_path / "castbridge.log"
     setup_logging("DEBUG", logfile)
     get_logger("test").debug("hello")
     logging.shutdown()
     assert "hello" in logfile.read_text(encoding="utf-8")
+
+
+def test_get_logger_prefixes_non_namespace_names() -> None:
+    """名字只是「以 castbridge 开头」但并非其子级时，也必须被加上前缀。"""
+    assert get_logger("capture").name == "castbridge.capture"
+    assert get_logger("castbridgex").name == "castbridge.castbridgex"
+    assert get_logger("castbridge.capture").name == "castbridge.capture"
+
+
+def test_setup_logging_falls_back_to_info_on_bad_level() -> None:
+    """级别名非法时应回退到 INFO，而不是抛 ValueError。"""
+    setup_logging("basic_format")
+    assert get_logger("test").getEffectiveLevel() == logging.INFO
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -319,7 +351,7 @@ def setup_logging(level: str = "INFO", logfile: Path | None = None) -> None:
         root.removeHandler(handler)
         handler.close()
 
-    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    root.setLevel(logging.getLevelNamesMapping().get(level.upper(), logging.INFO))
     formatter = logging.Formatter(
         "%(asctime)s %(levelname)-7s %(name)s %(message)s", "%H:%M:%S"
     )
@@ -341,7 +373,7 @@ def setup_logging(level: str = "INFO", logfile: Path | None = None) -> None:
 
 def get_logger(name: str) -> logging.Logger:
     """取得带统一前缀的子日志器。"""
-    if name.startswith(LOGGER_NAME):
+    if name == LOGGER_NAME or name.startswith(LOGGER_NAME + "."):
         return logging.getLogger(name)
     return logging.getLogger(f"{LOGGER_NAME}.{name}")
 
@@ -350,12 +382,15 @@ class LatencyTracker:
     """按阶段累计时延样本，输出中位数与 p95。"""
 
     def __init__(self) -> None:
+        """创建一个空的时延统计器。"""
         self._samples: dict[str, list[float]] = {}
 
     def add(self, stage: str, ms: float) -> None:
+        """记录某个阶段的一次耗时样本（毫秒）。"""
         self._samples.setdefault(stage, []).append(float(ms))
 
     def snapshot(self) -> dict[str, dict[str, float]]:
+        """返回各阶段的样本数、中位数、p95 与最大值。"""
         out: dict[str, dict[str, float]] = {}
         for stage, values in self._samples.items():
             ordered = sorted(values)
@@ -369,16 +404,18 @@ class LatencyTracker:
         return out
 
     def report(self) -> str:
+        """把当前统计结果序列化为 JSON 文本。"""
         return json.dumps(self.snapshot(), ensure_ascii=False, sort_keys=True)
 
     def reset(self) -> None:
+        """清空所有已记录的样本。"""
         self._samples.clear()
 ```
 
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_logging.py -q`
-Expected: PASS（4 passed）
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
