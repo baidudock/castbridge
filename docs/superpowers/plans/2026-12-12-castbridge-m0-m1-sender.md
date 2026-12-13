@@ -756,21 +756,26 @@ git commit -m "feat(core): 新增设置与配对凭据持久化"
   - `FEATURE_NEEDS_FAIRPLAY = 0x00004000`（bit 14：需 Apple FairPlay 握手）
   - `@dataclass(frozen=True) class AirPlayReceiver`：`name: str`、`address: str`、`port: int`、`device_id: str`、`model: str`、`features: int`、`src_vers: str`、`vv: str`、`pk: str`；属性 `supports_mirroring: bool`、`needs_fairplay: bool`
   - `parse_txt_record(name: str, address: str, port: int, txt: Mapping[str, str]) -> AirPlayReceiver`
-  - `discover(timeout: float = 3.0) -> list[AirPlayReceiver]`（浏览器服务类型 `_airplay._tcp`）
+  - `discover(timeout: float = 3.0) -> list[AirPlayReceiver]`（浏览器服务类型 `_airplay._tcp.local.` —— zeroconf 0.154.1 要求服务类型必须是全限定名，否则抛 `BadTypeInNameException`）
 
 - [ ] **Step 1: 写失败测试**
 
 `tests/unit/test_discovery.py`：
 
 ```python
+import pytest
+import zeroconf
+
 from castbridge.core.discovery import (
     FEATURE_NEEDS_FAIRPLAY,
     FEATURE_VIDEO_MIRROR,
+    discover,
     parse_txt_record,
 )
 
 
-def test_parse_txt_record_reads_known_keys():
+def test_parse_txt_record_reads_known_keys() -> None:
+    """TXT 记录里的已知键应被正确解析。"""
     receiver = parse_txt_record(
         "客厅电视",
         "192.168.1.50",
@@ -789,7 +794,8 @@ def test_parse_txt_record_reads_known_keys():
     assert receiver.src_vers == "770.8.1"
 
 
-def test_supports_mirroring_when_bit0_set():
+def test_supports_mirroring_when_bit0_set() -> None:
+    """features 的 bit 0 置位表示支持视频镜像。"""
     receiver = parse_txt_record(
         "tv", "1.2.3.4", 7000, {"features": hex(FEATURE_VIDEO_MIRROR)}
     )
@@ -797,23 +803,115 @@ def test_supports_mirroring_when_bit0_set():
     assert receiver.needs_fairplay is False
 
 
-def test_needs_fairplay_when_bit14_set():
+def test_needs_fairplay_when_bit14_set() -> None:
+    """features 的 bit 14 置位表示需要 FairPlay 握手。"""
     receiver = parse_txt_record(
         "atv", "1.2.3.4", 7000, {"features": hex(FEATURE_NEEDS_FAIRPLAY)}
     )
     assert receiver.needs_fairplay is True
 
 
-def test_missing_features_defaults_to_zero():
+def test_missing_features_defaults_to_zero() -> None:
+    """缺少 features 等键时全部退回到默认值。"""
     receiver = parse_txt_record("tv", "1.2.3.4", 7000, {})
     assert receiver.features == 0
     assert receiver.supports_mirroring is False
     assert receiver.device_id == ""
 
 
-def test_features_accepts_decimal_and_hex():
+def test_features_accepts_decimal_and_hex() -> None:
+    """features 支持十进制写法。"""
     receiver = parse_txt_record("tv", "1.2.3.4", 7000, {"features": "1"})
     assert receiver.features == 1
+
+
+def test_features_accepts_hex_prefix() -> None:
+    """features 支持 0x 前缀的十六进制写法。"""
+    receiver = parse_txt_record("tv", "1.2.3.4", 7000, {"features": "0x5A7FFFF7"})
+    assert receiver.features == 0x5A7FFFF7
+
+
+def test_features_accepts_bare_hex() -> None:
+    """features 支持不带 0x 前缀的十六进制写法。"""
+    receiver = parse_txt_record("tv", "1.2.3.4", 7000, {"features": "5A7FFFF7"})
+    assert receiver.features == 0x5A7FFFF7
+
+
+def test_features_invalid_defaults_to_zero() -> None:
+    """features 完全无法解析时按 0 处理。"""
+    receiver = parse_txt_record("tv", "1.2.3.4", 7000, {"features": "not-a-number"})
+    assert receiver.features == 0
+
+
+class _FakeServiceInfo:
+    """模拟 zeroconf 的 ServiceInfo。"""
+
+    port = 7000
+    properties = {
+        b"deviceid": b"AA:BB:CC:DD:EE:FF",
+        b"model": b"TCL55C6M",
+        b"features": b"0x5A7FFFF7",
+        b"flag": None,  # RFC 6763 的布尔属性：只有键没有等号
+    }
+
+    def parsed_addresses(self) -> list[str]:
+        """返回示例地址。"""
+        return ["192.168.1.50"]
+
+
+class _FakeZeroconf:
+    """模拟 zeroconf.Zeroconf，完全不做网络操作。"""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """接受并忽略 zeroconf 的构造参数。"""
+
+    def get_service_info(
+        self, type_: str, name: str, timeout: int | None = None
+    ) -> _FakeServiceInfo:
+        """返回一条固定的假服务信息。"""
+        return _FakeServiceInfo()
+
+    def close(self) -> None:
+        """模拟关闭 zeroconf 实例。"""
+
+
+class _FakeBrowser:
+    """模拟 zeroconf.ServiceBrowser，按真实 API 的约束做校验。"""
+
+    def __init__(
+        self,
+        zc: object,
+        type_: str,
+        handler: object | None = None,
+        listener: object | None = None,
+        **kwargs: object,
+    ) -> None:
+        """校验服务类型与监听器传参方式，然后投递一条假服务。"""
+        if "listeners" in kwargs:
+            raise TypeError("__init__() got an unexpected keyword argument 'listeners'")
+        if not type_.endswith(".local."):
+            raise ValueError(f"Type {type_!r} must end with '.local.'")
+        if listener is None:
+            raise TypeError("ServiceBrowser 需要 listener= 传入监听器")
+        listener.add_service(zc, type_, "客厅电视._airplay._tcp.local.")
+
+    def cancel(self) -> None:
+        """模拟取消浏览。"""
+
+
+def test_discover_parses_stubbed_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """discover() 应把 mDNS 服务解析成接收端列表（离线打桩，不联网）。"""
+    monkeypatch.setattr(zeroconf, "Zeroconf", _FakeZeroconf)
+    monkeypatch.setattr(zeroconf, "ServiceBrowser", _FakeBrowser)
+    receivers = discover(timeout=0.01)
+    assert len(receivers) == 1
+    receiver = receivers[0]
+    assert receiver.device_id == "AA:BB:CC:DD:EE:FF"
+    assert receiver.model == "TCL55C6M"
+    assert receiver.address == "192.168.1.50"
+    assert receiver.port == 7000
+    assert receiver.features == 0x5A7FFFF7
+    assert receiver.supports_mirroring is True
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -839,7 +937,7 @@ from castbridge.core.logging import get_logger
 
 LOGGER = get_logger(__name__)
 
-SERVICE_TYPE = "_airplay._tcp"
+SERVICE_TYPE = "_airplay._tcp.local."
 
 FEATURE_VIDEO_MIRROR = 0x00000001
 FEATURE_NEEDS_FAIRPLAY = 0x00004000
@@ -861,19 +959,26 @@ class AirPlayReceiver:
 
     @property
     def supports_mirroring(self) -> bool:
+        """是否支持视频镜像（features 的 bit 0）。"""
         return bool(self.features & FEATURE_VIDEO_MIRROR)
 
     @property
     def needs_fairplay(self) -> bool:
+        """是否需要 Apple FairPlay 握手（features 的 bit 14）。"""
         return bool(self.features & FEATURE_NEEDS_FAIRPLAY)
 
 
 def _parse_features(raw: str) -> int:
+    """解析 features 位掩码，支持 0x 前缀十六进制、裸十六进制与十进制。"""
     raw = (raw or "").strip()
     if not raw:
         return 0
     try:
         return int(raw, 0)
+    except ValueError:
+        pass
+    try:
+        return int(raw, 16)
     except ValueError:
         LOGGER.warning("无法解析 features=%r，按 0 处理", raw)
         return 0
@@ -897,7 +1002,10 @@ def parse_txt_record(
     )
 
 
-def _decode(value: bytes) -> str:
+def _decode(value: bytes | None) -> str:
+    """把 TXT 属性的字节值解码成文本；没有值的布尔属性返回空串。"""
+    if value is None:
+        return ""
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError:
@@ -905,42 +1013,53 @@ def _decode(value: bytes) -> str:
 
 
 def discover(timeout: float = 3.0) -> list[AirPlayReceiver]:
-    """浏览 _airplay._tcp，返回超时前发现的接收端列表。"""
+    """浏览 _airplay._tcp.local.，返回超时前发现的接收端列表。"""
     from zeroconf import ServiceBrowser, Zeroconf
 
     found: dict[str, AirPlayReceiver] = {}
 
     class _Listener:
+        """zeroconf 的 ServiceListener 实现。"""
+
         def add_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """收到新服务时读取并解析它的 TXT 记录。"""
             try:
                 info = zc.get_service_info(type_, name, timeout=int(timeout * 1000))
+                if info is None:
+                    return
+                addresses = (
+                    info.parsed_addresses()
+                    if hasattr(info, "parsed_addresses")
+                    else []
+                )
+                if not addresses:
+                    raw = info.addresses or []
+                    addresses = [socket.inet_ntoa(addr) for addr in raw]
+                if not addresses:
+                    return
+                txt = {
+                    _decode(key): _decode(value)
+                    for key, value in (info.properties or {}).items()
+                }
+                receiver = parse_txt_record(
+                    name, addresses[0], info.port or 7000, txt
+                )
             except Exception:  # noqa: BLE001 - 单个服务失败不应中断扫描
                 LOGGER.exception("读取服务信息失败: %s", name)
                 return
-            if info is None:
-                return
-            addresses = info.parsed_addresses() if hasattr(info, "parsed_addresses") else []
-            if not addresses:
-                raw = info.addresses or []
-                addresses = [socket.inet_ntoa(addr) for addr in raw]
-            if not addresses:
-                return
-            txt = {
-                _decode(key): _decode(value)
-                for key, value in (info.properties or {}).items()
-            }
-            receiver = parse_txt_record(name, addresses[0], info.port or 7000, txt)
             found[name] = receiver
 
         def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """服务信息更新时重新解析。"""
             self.add_service(zc, type_, name)
 
         def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """服务下线时从结果里移除。"""
             found.pop(name, None)
 
     zeroconf = Zeroconf()
     try:
-        browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listeners=[_Listener()])
+        browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listener=_Listener())
         time.sleep(timeout)
         browser.cancel()
     finally:
@@ -952,7 +1071,7 @@ def discover(timeout: float = 3.0) -> list[AirPlayReceiver]:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_discovery.py -q`
-Expected: PASS（5 passed）
+Expected: PASS（9 passed）
 
 - [ ] **Step 5: 提交**
 
