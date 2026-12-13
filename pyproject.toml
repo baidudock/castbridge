@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "AirPlay 镜像投屏软件：PC 投到电视，苹果设备投到本机"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-license = { text = "GPL-3.0-only" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 dependencies = [
     "zeroconf>=0.154.0",
     "pyatv>=0.18.0",
