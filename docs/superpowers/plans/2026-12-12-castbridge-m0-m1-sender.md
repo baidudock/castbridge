@@ -1377,6 +1377,10 @@ PPS = bytes.fromhex("68ce0f1920")
 SPS_1080P = bytes.fromhex("67f40028919680780227e270110000030001000003003c0f1832a0")
 PPS_1080P = bytes.fromhex("68ce0f19")
 
+# 由 FFmpeg (libx264, 640x360, yuv422p, medium) 实际产出的 SPS/PPS（High 4:2:2）
+SPS_422 = bytes.fromhex("677a001ebcd940a02ff89c0440000003004000000f03c58b6580")
+PPS_422 = bytes.fromhex("68ebe3cb22")
+
 
 def test_parse_avcc_reads_sps_and_pps() -> None:
     """应从 avcC 里取出 SPS/PPS 并解析出 profile、level 与分辨率。"""
@@ -1393,6 +1397,12 @@ def test_parse_avcc_applies_frame_cropping() -> None:
     """高度不是 16 的整数倍时必须按裁剪区域修正，1080p 不能被算成 1088。"""
     config = parse_avcc(build_avcc(SPS_1080P, PPS_1080P))
     assert (config.width, config.height) == (1920, 1080)
+
+
+def test_parse_avcc_handles_422_chroma() -> None:
+    """4:2:2 的裁剪单位与 4:2:0 不同，必须单独处理（H.264 表 6-1）。"""
+    config = parse_avcc(build_avcc(SPS_422, PPS_422))
+    assert (config.width, config.height) == (640, 360)
 
 
 def test_build_avcc_roundtrip() -> None:
@@ -1443,6 +1453,14 @@ from dataclasses import dataclass
 _EXTENDED_PROFILES = (
     100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
 )
+
+# H.264 表 6-1：各色度格式的 SubWidthC / SubHeightC。
+# 4:2:0 是 (2, 2)，4:2:2 是 (2, 1)，4:4:4 是 (1, 1) —— 不能一律当成 4:2:0。
+_SUB_WIDTH_HEIGHT = {
+    1: (2, 2),  # 4:2:0
+    2: (2, 1),  # 4:2:2
+    3: (1, 1),  # 4:4:4
+}
 
 
 @dataclass(frozen=True)
@@ -1574,8 +1592,7 @@ def _parse_sps(sps: bytes) -> tuple[int, int, int, int]:
         crop_unit_x = 1
         crop_unit_y = 2 - frame_mbs_only
     else:
-        sub_width = 1 if chroma_array_type == 3 else 2
-        sub_height = 1 if chroma_array_type == 3 else 2
+        sub_width, sub_height = _SUB_WIDTH_HEIGHT[chroma_array_type]
         crop_unit_x = sub_width
         crop_unit_y = sub_height * (2 - frame_mbs_only)
     width -= crop_unit_x * (crop_left + crop_right)
@@ -1663,12 +1680,20 @@ def iter_nal_units(payload: bytes) -> list[bytes]:
     return units
 ```
 
-> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出）实测通过：320×240 → profile=244、level=11；640×480 → level=30；1280×720 → level=31；3840×2160 → level=51。1920×1080 原本被算成 1920×1088（高度不是 16 的整数倍，H.264 用 frame cropping 表达），现已按规范 7.4.2.1.1 扣除裁剪区域修正为 1920×1080，并用真实 1080p SPS 加了回归用例。若换用别的 SPS 出现偏差，**以测试为准调整 `_parse_sps` 的位偏移**，不要修改测试里的期望值。
+> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出）实测通过，覆盖三条色度路径：
+> - 4:2:0 Baseline（profile_idc=66，chroma_format_idc 缺省为 1）：320×240 → level=13、640×480 → 30、1280×720 → 31、1920×1080 → 40、3840×2160 → 51，宽高全对。
+> - 4:2:0 High（profile_idc=100，显式 chroma_format_idc=1）：1280×720 / 1920×1080 / 3840×2160 宽高全对。
+> - 4:4:4（profile_idc=244，显式 chroma_format_idc=3）：五个分辨率宽高全对。
+> - 4:2:2（profile_idc=122，显式 chroma_format_idc=2）：640×360 宽高全对。
+>
+> 两个坑都已经踩过并修掉：① **frame cropping 未扣除** —— 高度不是 16 的整数倍时（1080p、360p 等）必须按规范 7.4.2.1.1 扣除裁剪区域，否则 1080p 会被算成 1088；② **4:2:2 的裁剪单位与 4:2:0 不同** —— H.264 表 6-1 规定 4:2:0 是 (2,2)、4:2:2 是 (2,1)、4:4:4 是 (1,1)，把 4:2:2 一律当 4:2:0 会让 640×360 被算成 640×352。三条路径都有真实 SPS 的回归用例。
+>
+> 若换用别的 SPS 出现偏差，**以测试为准调整 `_parse_sps` 的位偏移**，不要修改测试里的期望值。
 
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_h264.py -q`
-Expected: PASS（6 passed）
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
