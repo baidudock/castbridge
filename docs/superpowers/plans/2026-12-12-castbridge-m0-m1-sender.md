@@ -1188,7 +1188,6 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import Optional
 
 TAG_VIDEO = 9
 CODEC_AVC = 7
@@ -1216,7 +1215,7 @@ def _si24(data: bytes) -> int:
     return value - (1 << 24) if value & 0x800000 else value
 
 
-def _video_tag(data: bytes, timestamp: int) -> Optional[VideoTag]:
+def _video_tag(data: bytes, timestamp: int) -> VideoTag | None:
     first = data[0]
     if first & 0x80:
         keyframe = (first >> 4) & 0x07 == 1
