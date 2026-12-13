@@ -1,3 +1,7 @@
+import subprocess
+
+import pytest
+
 from castbridge.sender.encoder import (
     ENCODER_CANDIDATES,
     EncodeParams,
@@ -89,3 +93,52 @@ def test_build_capture_command_gdi_uses_gdigrab() -> None:
     joined = " ".join(command)
     assert "gdigrab" in joined
     assert "desktop" in joined
+
+
+def test_build_capture_command_gdi_pins_video_size() -> None:
+    """GDI 采集必须钉死帧尺寸，否则 gdigrab 会按整个虚拟桌面输出，帧长对不上。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi")
+    assert "-video_size" in command
+    assert "1920x1080" in command
+    # -video_size 是 gdigrab 的输入选项，必须排在 -i 之前
+    assert command.index("-video_size") < command.index("-i")
+
+
+def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只看 FFmpeg 构建会漏掉驱动层面的不可用，探测必须真的启动一次编码器。"""
+    listing = (
+        " Encoders:\n"
+        " V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n"
+        " V..... h264_qsv             H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+        " V..... h264_mf              Media Foundation H.264 encoder (codec h264)\n"
+    )
+    probed: list[str] = []
+
+    def fake_run(
+        command: list[str],
+        timeout: int = 20,
+        input_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "-encoders" in command:
+            return subprocess.CompletedProcess(command, 0, listing.encode("utf-8"), b"")
+        encoder = command[command.index("-c:v") + 1]
+        probed.append(encoder)
+        code = 1 if encoder == "h264_nvenc" else 0
+        return subprocess.CompletedProcess(command, code, b"", b"")
+
+    monkeypatch.setattr("castbridge.sender.encoder._run_ffmpeg", fake_run)
+    assert probe_encoders() == ["h264_qsv", "h264_mf", "libx264"]
+    assert probed == list(ENCODER_CANDIDATES)
+
+
+def test_probe_encoders_returns_empty_without_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """找不到 ffmpeg 时返回空列表。"""
+    monkeypatch.setattr("castbridge.sender.encoder.shutil.which", lambda name: None)
+    assert probe_encoders() == []

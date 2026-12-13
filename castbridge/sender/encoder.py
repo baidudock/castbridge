@@ -35,7 +35,7 @@ class EncodeParams:
 
 
 def parse_encoder_list(text: str) -> list[str]:
-    """从 `ffmpeg -encoders` 的输出里挑出可用的候选编码器，保持候选顺序。"""
+    """从 `ffmpeg -encoders` 的输出里挑出构建里有的候选编码器，保持候选顺序。"""
     available: list[str] = []
     for name in ENCODER_CANDIDATES:
         if name == "libx264":
@@ -48,27 +48,78 @@ def parse_encoder_list(text: str) -> list[str]:
 
 
 def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]:
-    """返回本机实际可用的编码器，按候选优先级排列。
+    """返回本机**真正能跑起来**的候选编码器，按候选优先级排列。
 
-    注意：这里只能看出 FFmpeg **构建**支持哪些编码器，看不出显卡驱动是否真的
-    能用（例如本机 h264_nvenc 出现在 `-encoders` 里，但驱动版本不够，运行时会失败），
-    调用方要准备好回退。
+    只看 `ffmpeg -encoders` 只能看出 FFmpeg **构建**支持哪些编码器，看不出显卡驱动
+    是否真的能用（例如本机 h264_nvenc 出现在 `-encoders` 里，但驱动版本不够，运行期
+    必然失败）。所以这里对每个候选都真实编码一帧，失败的直接剔除。
     """
     if shutil.which(ffmpeg) is None:
         LOGGER.warning("找不到 ffmpeg：%s", ffmpeg)
         return []
     try:
-        result = subprocess.run(
-            [ffmpeg, "-hide_banner", "-encoders"],
-            capture_output=True,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        result = _run_ffmpeg([ffmpeg, "-hide_banner", "-encoders"])
     except (OSError, subprocess.SubprocessError):
         LOGGER.exception("调用 ffmpeg 失败")
         return []
-    return parse_encoder_list(result.stdout)
+    candidates = parse_encoder_list(result.stdout.decode("utf-8", "replace"))
+    return [name for name in candidates if _encoder_can_start(ffmpeg, name)]
+
+
+def _run_ffmpeg(
+    command: list[str], timeout: int = 20, input_bytes: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    """执行一条 FFmpeg 命令并返回结果。
+
+    走字节模式：要往 stdin 喂原始像素时，文本模式会拒绝 bytes 输入。
+    """
+    return subprocess.run(
+        command,
+        input=input_bytes,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _encoder_can_start(ffmpeg: str, encoder: str) -> bool:
+    """真实编码一帧，判断该编码器在这台机器上是否真的可用。
+
+    用 rawvideo 喂一帧 64x64 的黑图，不依赖 lavfi 滤镜，任何 FFmpeg 构建都跑得起来。
+    """
+    frame = b"\x00" * (64 * 64 * 4)
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-s",
+        "64x64",
+        "-r",
+        "1",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        result = _run_ffmpeg(command, input_bytes=frame)
+    except (OSError, subprocess.SubprocessError):
+        LOGGER.debug("编码器 %s 启动失败", encoder, exc_info=True)
+        return False
+    if result.returncode != 0:
+        LOGGER.info("编码器 %s 在本机不可用（运行期失败）", encoder)
+        return False
+    return True
 
 
 def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]:
@@ -130,6 +181,10 @@ def build_capture_command(
         "gdigrab",
         "-framerate",
         str(params.fps),
+        # 必须钉死帧尺寸：gdigrab 默认输出整个虚拟桌面（本机是 3840x1080），
+        # 而 GdiBackend.grab() 按 width*height*4 读固定长度，尺寸对不上就永久错位。
+        "-video_size",
+        f"{params.width}x{params.height}",
         "-i",
         "desktop",
         "-pix_fmt",
