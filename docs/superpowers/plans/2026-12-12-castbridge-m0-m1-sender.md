@@ -5940,6 +5940,20 @@ def test_send_matches_bare_device_name(
     assert "不支持" in capsys.readouterr().out
 
 
+def test_send_matches_device_name_containing_dots(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """mDNS 实例名允许含点号 —— 照着 scan 输出敲裸名要能选到设备。"""
+    receiver = parse_txt_record(
+        "Apple TV.2._airplay._tcp.local.", "1.2.3.4", 7000, {"features": "0"}
+    )
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "Apple TV.2"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
 def test_doctor_runs_and_returns_zero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -6051,15 +6065,26 @@ def _cmd_doctor() -> int:
     return 0
 
 
+# mDNS 实例名的服务后缀。实例名本身**允许含点号**（RFC 6763 §4.1），
+# 所以要按这个已知后缀剥离，不能按第一个点切。
+SERVICE_SUFFIX = "._airplay._tcp.local."
+
+
 def _matches_device(item: AirPlayReceiver, device: str) -> bool:
     """按裸名或完整 mDNS 实例名匹配设备。
 
     AirPlayReceiver.name 存的是完整实例名（例如「客厅电视._airplay._tcp.local.」），
     而用户只会敲裸名，两种都要认。
+
+    实例名里可以带点号（RFC 6763 §4.1 允许，现实设备名如「Apple TV.2」
+    「Living.Room TV」都属此类），所以裸名要按已知的服务后缀剥离，
+    按第一个点切会把「Apple TV.2」截成「Apple TV」，导致 scan 能列出、
+    send 却说找不到。
     """
-    label = item.name.split(".")[0]
     wanted = device.strip().lower()
-    return wanted in (item.name.lower(), label.lower())
+    name = item.name.lower()
+    label = name[: -len(SERVICE_SUFFIX)] if name.endswith(SERVICE_SUFFIX) else name
+    return wanted in (name, label)
 
 
 def _cmd_send(device: str, timeout: float) -> int:
@@ -6112,7 +6137,7 @@ if __name__ == "__main__":
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_cli.py -q`
-Expected: PASS（7 passed）
+Expected: PASS（8 passed）
 
 再跑全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: 全部 PASS（≥ 71 passed）
 
