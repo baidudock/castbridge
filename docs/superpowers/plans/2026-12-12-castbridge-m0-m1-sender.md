@@ -205,6 +205,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # 托管 runner 镜像**不带 FFmpeg**。装上它，编码器探测那条用例才能真的
+      # 跑一次真实探测，而不是因为 PATH 上没有 ffmpeg 直接早退。
+      # 装不上也不该让整条流水线红掉 —— 用例本身不依赖真实 ffmpeg。
+      - name: 安装 FFmpeg
+        run: choco install ffmpeg --no-progress
+        continue-on-error: true
       - run: python -m pip install -e ".[dev,windows]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
       - run: python -m pytest -q
   ubuntu:
@@ -214,6 +220,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: 安装 FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        continue-on-error: true
       - run: python -m pip install -e ".[dev]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
       - name: 仅跑协议层单测（无 Windows 依赖）
         run: python -m pytest -q tests/unit
@@ -969,7 +978,13 @@ class AirPlayReceiver:
 
 
 def _parse_features(raw: str) -> int:
-    """解析 features 位掩码，支持 0x 前缀十六进制、裸十六进制与十进制。"""
+    """解析 features 位掩码。
+
+    真实设备发的是 ``0x`` 前缀的十六进制（``0x5A7FFFF7``）或十进制，两种都能
+    正确解析。注意**裸十六进制按十进制解读**：``int(raw, 0)`` 只在没有前缀时
+    才当十进制，所以 ``"4001"`` 解析成 4001 而不是 0x4001 —— 不要依赖裸
+    十六进制这种写法。
+    """
     raw = (raw or "").strip()
     if not raw:
         return 0
@@ -1160,6 +1175,46 @@ def test_video_tag_dataclass_defaults() -> None:
     tag = VideoTag("frame", 1, 2, False, b"x")
     assert tag.pts_ms == 2
     assert tag.keyframe is False
+
+
+def test_reader_keeps_timestamps_unsigned() -> None:
+    """FLV 的时间戳是无符号的：超过 2**31 毫秒（约 24.85 天）不能变成负数。
+
+    负时间戳会一路带到发送热路径，把视频包的无符号 64 位时间戳字段炸掉。
+    """
+    stream = (
+        write_header()
+        + write_video_tag("frame", 0x80000000, b"\xaa\xbb", keyframe=True)
+    )
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert len(tags) == 1
+    assert tags[0].dts_ms == 0x80000000
+    assert tags[0].pts_ms == 0x80000000
+
+
+def test_reader_clamps_a_negative_composition_offset() -> None:
+    """合成时间偏移把 pts 推成负数时要夹到 0，不能把负数带到下游。"""
+    stream = (
+        write_header()
+        + write_video_tag(
+            "frame", 0, b"\x00\x00\x00\x02\x65", keyframe=True, cts_ms=-100
+        )
+    )
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert len(tags) == 1
+    assert tags[0].pts_ms == 0
+
+
+def test_end_tag_uses_the_keyframe_frame_type() -> None:
+    """序列结束包的帧类型字节必须是 0x17（FFmpeg 实测就是这么写的）。
+
+    tag 布局：11 字节 tag 头 + 1 字节帧类型/codec + 1 字节 AVCVideoPacketType。
+    """
+    tag = write_video_tag("end", 0, b"")
+    assert tag[11] == 0x17
+    assert tag[12] == 2
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -1200,7 +1255,8 @@ Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.p
 # SOFTWARE.
 #
 # 改编内容：模块路径与包结构、模块与函数 docstring 译为中文、
-# Optional[X] 标注改为 X | None、补充测试与使用说明。
+# Optional[X] 标注改为 X | None、VideoTag 改为 @dataclass(frozen=True)、
+# 补充测试与使用说明。
 """FLV 容器的读写。
 
 AirPlay 镜像的视频不是裸 H.264，而是包在 FLV 里：每个 tag 自带长度，帧到齐即可用，
@@ -1244,6 +1300,17 @@ def _si24(data: bytes) -> int:
     return value - (1 << 24) if value & 0x800000 else value
 
 
+def _pts(timestamp: int, cts: bytes) -> int:
+    """由 dts 与合成时间偏移算出 pts；算出来的负数一律夹到 0。
+
+    FLV 里只有合成时间偏移是有符号的（24 位），时间戳本身是无符号的。
+    偏移大到把 pts 推成负数时，负的显示时刻既没有意义也没有地方能表示 ——
+    夹到 0 才不会把负数一路带到下游的时间戳字段里。
+    """
+    value = timestamp + _si24(cts)
+    return value if value > 0 else 0
+
+
 def _video_tag(data: bytes, timestamp: int) -> VideoTag | None:
     first = data[0]
     if first & 0x80:
@@ -1255,7 +1322,7 @@ def _video_tag(data: bytes, timestamp: int) -> VideoTag | None:
         if kind is None:
             return None
         if packet == 1:
-            return VideoTag(kind, timestamp, timestamp + _si24(data[5:8]), keyframe, data[8:])
+            return VideoTag(kind, timestamp, _pts(timestamp, data[5:8]), keyframe, data[8:])
         return VideoTag(kind, timestamp, timestamp, keyframe, data[5:])
     if first & 0x0F != CODEC_AVC:
         raise FlvError(f"FLV 视频 codec 是 {first & 0x0F}，不是 H.264")
@@ -1265,7 +1332,7 @@ def _video_tag(data: bytes, timestamp: int) -> VideoTag | None:
     kind = {0: CONFIG, 1: FRAME, 2: END}.get(data[1])
     if kind is None:
         return None
-    return VideoTag(kind, timestamp, timestamp + _si24(data[2:5]), keyframe, data[5:])
+    return VideoTag(kind, timestamp, _pts(timestamp, data[2:5]), keyframe, data[5:])
 
 
 class FlvReader:
@@ -1297,9 +1364,10 @@ class FlvReader:
             size = int.from_bytes(buf[pos + 1 : pos + 4], "big")
             if len(buf) - pos < 11 + size + 4:
                 break
+            # FLV 的时间戳是**无符号**的：24 位低字节 + 1 字节高位扩展，
+            # 合起来是 32 位无符号毫秒。曾按有符号处理，超过 2**31 毫秒
+            # （约 24.85 天）就被当成负数，一路带到发送热路径上炸掉。
             timestamp = int.from_bytes(buf[pos + 4 : pos + 7], "big") | (buf[pos + 7] << 24)
-            if timestamp & 0x80000000:
-                timestamp -= 1 << 32
             data = bytes(buf[pos + 11 : pos + 11 + size])
             pos += 11 + size + 4
             self.tags += 1
@@ -1322,7 +1390,11 @@ def write_video_tag(
 ) -> bytes:
     """一个 AVC 视频 tag 及其 PreviousTagSize。"""
     packet = {CONFIG: 0, FRAME: 1, END: 2}[kind]
-    body = bytes([(0x10 if keyframe or kind == CONFIG else 0x20) | CODEC_AVC, packet])
+    # 视频 tag 首字节 = 帧类型(高 4 位) | codec id(低 4 位)。序列结束包
+    # （AVCVideoPacketType=2）按 FLV 规范要用帧类型 1，实测 FFmpeg 写出来的
+    # 也是 0x17；当成帧间帧（0x27）会让一部分解复用器不认这个 tag。
+    frame_type = 0x10 if (keyframe or kind in (CONFIG, END)) else 0x20
+    body = bytes([frame_type | CODEC_AVC, packet])
     body += (cts_ms & 0xFFFFFF).to_bytes(3, "big") + data
     ts = timestamp_ms & 0xFFFFFFFF
     header = bytes([TAG_VIDEO]) + len(body).to_bytes(3, "big") + (ts & 0xFFFFFF).to_bytes(3, "big")
@@ -1723,6 +1795,7 @@ git commit -m "feat(sender): 新增 avcC 记录构造与 SPS 解析"
 `tests/unit/test_seal.py`：
 
 ```python
+import pytest
 from cryptography.exceptions import InvalidTag
 
 from castbridge.sender.protocol.seal import (
@@ -1792,6 +1865,23 @@ def test_seal_raw_is_prefixed_with_counter() -> None:
     raw = sealer.seal_raw(b"abc", 9)
     assert int.from_bytes(raw[:8], "big") == 9
     assert len(raw) > 8
+
+
+def test_seal_raw_puts_the_tag_in_the_last_16_bytes() -> None:
+    """Poly1305 tag 必须落在最后 16 字节 —— 接收端就是从尾部切它的。"""
+    sealer = Sealer(b"k" * 32)
+    raw = sealer.seal_raw(b"abc", 9)
+    assert len(raw) == 8 + len(b"abc") + 16
+    assert raw[-16:] == SealedFrame.from_bytes(raw).tag
+
+
+def test_seal_rejects_a_counter_out_of_range() -> None:
+    """计数器越界必须抛 ValueError，而不是 struct 抛的英文异常。"""
+    sealer = Sealer(b"k" * 32)
+    with pytest.raises(ValueError):
+        sealer.seal(b"data", -1)
+    with pytest.raises(ValueError):
+        sealer.seal(b"data", 1 << 64)
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -1833,9 +1923,22 @@ def derive_session_key(shared_secret: bytes, salt: bytes, info: bytes) -> bytes:
     ).derive(shared_secret)
 
 
+def _counter_bytes(counter: int) -> bytes:
+    """把计数器编成 8 字节大端；非法值在这里就被挡住。
+
+    计数器必须是 0..2**64-1 的整数。越界时 struct 抛的是英文的 struct.error，
+    那种异常既不继承 ValueError、也没有中文说明，调用方既接不住也看不懂。
+    """
+    if isinstance(counter, bool) or not isinstance(counter, int):
+        raise TypeError(f"计数器必须是整数，收到 {type(counter).__name__}")
+    if not 0 <= counter <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"计数器必须在 0 到 2**64-1 之间，收到 {counter}")
+    return struct.pack(">Q", counter)
+
+
 def _nonce(counter: int) -> bytes:
     """计数器转 12 字节 nonce：4 字节零 + 8 字节大端计数器。"""
-    return b"\x00" * 4 + struct.pack(">Q", counter)
+    return b"\x00" * 4 + _counter_bytes(counter)
 
 
 @dataclass(frozen=True)
@@ -1848,7 +1951,7 @@ class SealedFrame:
 
     def to_bytes(self) -> bytes:
         """序列化为 counter||ciphertext||tag 的连续字节。"""
-        return struct.pack(">Q", self.counter) + self.ciphertext + self.tag
+        return _counter_bytes(self.counter) + self.ciphertext + self.tag
 
     @staticmethod
     def from_bytes(data: bytes) -> SealedFrame:
@@ -2610,6 +2713,7 @@ git commit -m "feat(sender): 新增最小 bplist00 写入器"
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -2788,6 +2892,56 @@ def test_client_reads_response_body_by_response_content_length(
 
     response = asyncio.run(scenario())
     assert response.body == b"abcd"
+
+
+def test_send_interleaved_times_out_when_the_peer_stops_reading() -> None:
+    """对端停止读时，写路径必须按 timeout 报错，不能永远挂着。
+
+    读路径早就包了 wait_for，写路径没有：对端一停读，TCP 发送缓冲填满，
+    drain() 会一直挂着，会话既发不出下一帧，也退不出去。
+    """
+
+    class _BlockingTransport:
+        """记录 abort() 调用的假传输。"""
+
+        def __init__(self) -> None:
+            """初始化标记。"""
+            self.aborted = False
+
+        def abort(self) -> None:
+            """记下强制断开。"""
+            self.aborted = True
+
+    class _BlockingWriter:
+        """模拟一个写不出去的连接：drain() 永远不返回。"""
+
+        def __init__(self) -> None:
+            """准备传输层与写入记录。"""
+            self.transport = _BlockingTransport()
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            """假装写成功。"""
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            """永远不返回，模拟发送缓冲被填满。"""
+            await asyncio.sleep(3600)
+
+    client = RtspClient("1.2.3.4", port=7000, timeout=0.2)
+    writer = _BlockingWriter()
+    client._writer = writer  # type: ignore[assignment]
+
+    async def scenario() -> None:
+        """往一个写不出去的连接里发一帧。"""
+        await client.send_interleaved(0, b"payload")
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(scenario())
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, f"写路径阻塞了 {elapsed:.2f} 秒，timeout 没生效"
+    assert writer.transport.aborted is True
 ```
 
 > 测试用 `asyncio.run` 而不是 `pytest-asyncio`，避免引入新依赖。
@@ -2923,7 +3077,7 @@ class RtspClient:
         payload += b"\r\n" + req.body
 
         self._writer.write(payload)
-        await self._writer.drain()
+        await self._drain()
 
         head = await asyncio.wait_for(
             self._reader.readuntil(b"\r\n\r\n"), timeout=self.timeout
@@ -2980,14 +3134,35 @@ class RtspClient:
             )
         frame = b"$" + bytes([channel]) + struct.pack(">H", len(payload)) + payload
         self._writer.write(frame)
-        await self._writer.drain()
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """把写缓冲刷出去，并给写路径加上超时。
+
+        读路径的 readuntil 早就包了 wait_for，写路径却没有：对端一旦停止读，
+        TCP 发送缓冲填满，drain() 会**一直**挂着 —— 会话既发不出下一帧，也
+        退不出去（stop() 关不掉它）。写路径必须和读路径一样有上界。
+        """
+        if self._writer is None:
+            raise RuntimeError("尚未连接")
+        try:
+            await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+        except TimeoutError as exc:
+            # 写不动了：强制断开，别让关闭阶段卡在「把缓冲刷出去」上。
+            try:
+                self._writer.transport.abort()
+            except Exception:  # noqa: BLE001 - 强制断开失败不影响主流程
+                LOGGER.debug("强制断开 RTSP 连接时出错", exc_info=True)
+            raise TimeoutError(f"写入 RTSP 数据超时（{self.timeout} 秒）") from exc
 
     async def close(self) -> None:
         """关闭连接并释放读写端。"""
         if self._writer is not None:
             self._writer.close()
             try:
-                await self._writer.wait_closed()
+                # 关闭也可能卡住：缓冲里的数据送不出去时，等连接真正关闭会
+                # 一直等下去。给它一个上界，close() 必须能返回。
+                await asyncio.wait_for(self._writer.wait_closed(), timeout=self.timeout)
             except Exception:  # noqa: BLE001 - 关闭失败不影响主流程
                 LOGGER.debug("关闭 RTSP 连接时出错", exc_info=True)
         self._reader = None
@@ -3100,6 +3275,16 @@ def test_to_ntp_time_keeps_fractional_seconds() -> None:
     """小数秒必须保留 —— 只给整秒会把电视的帧调度量化到 1 秒粒度。"""
     assert to_ntp_time(0.5) == (NTP_EPOCH_OFFSET << 32) + (1 << 31)
     assert to_ntp_time(0.25) == (NTP_EPOCH_OFFSET << 32) + (1 << 30)
+
+
+def test_build_response_declares_sub_second_precision() -> None:
+    """精度字段必须声明亚秒精度 —— 声明 1 秒精度与实际给出的亚秒时间戳矛盾。
+
+    precision 是 2**-n 秒，n 是有符号的 8 位数：-23 约合 117 纳秒。
+    """
+    responder = NtpResponder()
+    response = responder.build_response(_request())
+    assert struct.unpack_from("b", response, 3)[0] == -23
 
 
 def test_build_response_carries_fractional_seconds() -> None:
@@ -3216,7 +3401,10 @@ class NtpResponder:
         response[0] = 0x24  # LI=0, VN=4, Mode=4(server)
         response[1] = 0x01  # stratum 1
         response[2] = 0xEC  # poll
-        response[3] = 0x00  # precision
+        # precision：2**-n 秒，n 是有符号的 8 位数。这里声明 -23（约 117 纳秒），
+        # 与实际提供的 32.32 定点亚秒时间戳相符；声明 0x00 等于宣称只有 1 秒
+        # 精度，和「整秒量化会让 <300ms 的目标失效」直接冲突。
+        response[3] = 0xE9  # precision = -23
         struct.pack_into(">I", response, 4, 0)  # root delay
         struct.pack_into(">I", response, 8, 0)  # root dispersion
         struct.pack_into(">I", response, 12, 0xEC000000)  # reference id
@@ -3476,6 +3664,12 @@ def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
         code = 1 if encoder == "h264_nvenc" else 0
         return subprocess.CompletedProcess(command, code, b"", b"")
 
+    # probe_encoders() 第一步是 shutil.which(ffmpeg)：找不到就直接返回空列表。
+    # 托管 runner 的 PATH 上没有 ffmpeg，用例必须自己把这一步挡掉，否则
+    # 断言的是 [] 而不是「剔除运行期失败的候选」。
+    monkeypatch.setattr(
+        "castbridge.sender.encoder.shutil.which", lambda name: f"/fake/bin/{name}"
+    )
     monkeypatch.setattr("castbridge.sender.encoder._run_ffmpeg", fake_run)
     assert probe_encoders() == ["h264_qsv", "h264_mf", "libx264"]
     assert probed == list(ENCODER_CANDIDATES)
@@ -3515,11 +3709,12 @@ class _FakePipe:
     「无超时阻塞读」这个缺陷完全藏起来。
     """
 
-    def __init__(self, chunks: list[bytes] | None = None) -> None:
+    def __init__(self, chunks: list[bytes] | None = None, eof: bool = False) -> None:
         """记下要依次吐出的数据。"""
         self._chunks = list(chunks or [])
         self._buffer = bytearray()
         self._closed = threading.Event()
+        self._eof = eof
         self.chunks_served = 0
 
     def read(self, size: int) -> bytes:
@@ -3529,6 +3724,8 @@ class _FakePipe:
                 self._buffer += self._chunks.pop(0)
                 self.chunks_served += 1
                 continue
+            if self._eof:
+                return b""
             # 没有数据了：阻塞等待，直到管道关闭。
             # 等满 10 秒还没关闭就当 EOF —— 让「无超时阻塞读」的回归表现为
             # 「测试失败」，而不是「CI 永久挂起」。
@@ -3685,23 +3882,29 @@ def test_select_backend_gives_up_when_gdi_capture_dies(
 def test_gdi_backend_grab_returns_none_without_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """管道里没有帧时 grab() 要返回 None，不能一直阻塞。"""
+    """管道里没有新帧时 grab() 要返回 None，不能一直阻塞。
+
+    采集先产出一帧让 start() 通过启动检查，把这一帧取走之后再 grab()，
+    就必须按 read_timeout 返回 None。
+    """
+    frame = b"\x09" * (8 * 8 * 4)
 
     def fake_popen(command, stdout=None, stderr=None):
         return _FakePopen(
-            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
         )
 
     monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
     backend = GdiBackend(
-        width=64, height=64, fps=1, read_timeout=0.2, startup_timeout=0.1
+        width=8, height=8, fps=1, read_timeout=0.2, startup_timeout=1.0
     )
     backend.start()
     try:
+        assert backend.grab() is not None
         started = time.monotonic()
-        frame = backend.grab()
+        empty = backend.grab()
         elapsed = time.monotonic() - started
-        assert frame is None
+        assert empty is None
         # 光断言「返回 None」不够：把 grab() 改回无超时的阻塞管道读，一样会返回
         # None，只是晚了 10 秒。所以必须同时断言耗时上界。
         assert elapsed < 0.2 + 0.5, f"grab() 阻塞了 {elapsed:.2f} 秒，没有按 read_timeout 返回"
@@ -3767,6 +3970,106 @@ def test_gdi_backend_passes_offsets_to_the_capture_command(
         assert captured["offset_y"] == 8
     finally:
         backend.stop()
+
+
+def test_gdi_backend_start_refuses_to_run_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一个后端不能 start() 两次 —— 第二次会漏掉一个持续采屏的 FFmpeg 进程。"""
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=8, height=8, fps=1, startup_timeout=1.0)
+    backend.start()
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_start_fails_when_no_frame_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """进程活着却一帧都没出时 start() 必须报错 —— 静默成功会一路黑屏。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=8, height=8, fps=1, startup_timeout=0.2)
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            backend.start()
+        assert "没有产出任何帧" in str(excinfo.value)
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_reports_the_real_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """采集进程刚死时，报错里要给出真的退出码，不能是 None。"""
+
+    class _LateExitPopen(_FakePopen):
+        """退出码要等 wait() 才给得出的假进程。"""
+
+        def poll(self) -> int | None:
+            """退出前一直报「还活着」。"""
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            """等一会儿才真的退出。"""
+            self.returncode = 7
+            return self.returncode
+
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _LateExitPopen(
+            command,
+            stdout=_FakePipe([frame], eof=True),
+            stderr=stderr,
+            returncode=None,
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=1, read_timeout=0.5, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        # 先把启动检查用的那一帧取走
+        assert backend.grab() is not None
+        with pytest.raises(RuntimeError) as excinfo:
+            backend.grab()
+        assert "退出码 7" in str(excinfo.value)
+    finally:
+        backend.stop()
+
+
+def test_select_backend_reports_why_every_backend_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """三级降级全挂时，最终的报错要带上最后一次失败的原因。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    with pytest.raises(RuntimeError) as excinfo:
+        select_backend("gdi")
+    message = str(excinfo.value)
+    assert "没有可用的屏幕采集后端" in message
+    # 失败原因（FFmpeg 的退出码与 stderr 尾巴）必须能被用户看到
+    assert "退出码 1" in message
 
 
 def test_select_backend_passes_offsets_to_gdi(
@@ -4133,6 +4436,9 @@ class WgcBackend(CaptureBackend):
 
     def start(self) -> None:
         """启动 WGC 采集线程。"""
+        if self._capture is not None:
+            # 再 start() 一次会漏掉一个还在跑的采集线程与图形资源。
+            raise RuntimeError("WGC 采集已经在运行，请先 stop()")
         from windows_capture import WindowsCapture
 
         capture = WindowsCapture(
@@ -4197,6 +4503,9 @@ class DxgiBackend(CaptureBackend):
 
     def start(self) -> None:
         """启动 DXGI 桌面复制采集。"""
+        if self._camera is not None:
+            # 再 start() 一次会漏掉一个还在抓桌面的 DXGI 相机。
+            raise RuntimeError("DXGI 采集已经在运行，请先 stop()")
         import dxcam
 
         # dxcam 0.3 的参数是 device_idx（不是 device_id），而且必须显式要 BGRA：
@@ -4252,7 +4561,7 @@ class GdiBackend(CaptureBackend):
         offset_y: int = 0,
         queue_size: int = 4,
         read_timeout: float = 2.0,
-        startup_timeout: float = 2.0,
+        startup_timeout: float = 5.0,
     ) -> None:
         """记录采集分辨率、帧率、裁剪原点与队列参数。"""
         self.width = width
@@ -4276,6 +4585,10 @@ class GdiBackend(CaptureBackend):
 
     def start(self) -> None:
         """拉起 FFmpeg gdigrab 子进程采集桌面，并在后台线程读取帧。"""
+        if self._process is not None:
+            # 再 start() 一次会漏掉一个还在采屏的 FFmpeg 进程（外加它的管道
+            # 与读取线程）。任何重试逻辑都得先 stop()。
+            raise RuntimeError("GDI 采集已经在运行，请先 stop()")
         from castbridge.sender.encoder import EncodeParams, build_capture_command
 
         params = EncodeParams(
@@ -4381,6 +4694,9 @@ class GdiBackend(CaptureBackend):
 
         FFmpeg 启动失败是**立刻**退出的（例如请求尺寸超过虚拟桌面），必须在这里
         就把错误抛出去，采集后端的降级链才兜得住这种失败。
+
+        进程活着却一帧都没出，同样算失败：静默返回会让上层以为采集正常，
+        接着投出去一路黑屏，而且没有任何报错可查。
         """
         process = self._process
         if process is None:
@@ -4392,6 +4708,9 @@ class GdiBackend(CaptureBackend):
             if not self._frames.empty():
                 return
             time.sleep(0.02)
+        raise RuntimeError(
+            f"gdigrab 采集在 {self.startup_timeout} 秒内没有产出任何帧：{self._stderr_tail()}"
+        )
 
     def _raise_if_failed(self) -> None:
         """采集子进程已经死掉时抛出 RuntimeError，带上退出码与 stderr 尾巴。"""
@@ -4405,6 +4724,14 @@ class GdiBackend(CaptureBackend):
     def _describe_exit(self, process: subprocess.Popen[bytes]) -> str:
         """描述采集子进程的退出情况：退出码 + stderr 尾巴。"""
         code = process.poll()
+        if code is None:
+            # 进程还没被回收时 poll() 拿不到退出码。同一次故障在 start() 与
+            # grab() 两条路径上给出两个不同的退出码会把排障带偏，这里等它真的
+            # 退出（最多 2 秒）再取。
+            try:
+                code = process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                return f"gdigrab 采集进程仍在运行但已停止出帧：{self._stderr_tail()}"
         return f"gdigrab 采集进程已退出（退出码 {code}）：{self._stderr_tail()}"
 
     def _stderr_tail(self, limit: int = 500) -> str:
@@ -4437,6 +4764,7 @@ def select_backend(
     if preferred is not None and preferred not in BACKEND_NAMES:
         raise ValueError(f"未知采集后端 {preferred!r}，可选：{BACKEND_NAMES}")
     order = (preferred,) if preferred is not None else BACKEND_NAMES
+    last_error: Exception | None = None
     for name in order:
         backend: CaptureBackend
         if name == "gdi":
@@ -4447,7 +4775,8 @@ def select_backend(
             )
         try:
             backend.start()
-        except Exception:  # noqa: BLE001 - 换下一个后端
+        except Exception as exc:  # noqa: BLE001 - 换下一个后端
+            last_error = exc
             LOGGER.warning("采集后端 %s 不可用，尝试下一个", name, exc_info=True)
             try:
                 backend.stop()
@@ -4456,7 +4785,11 @@ def select_backend(
             continue
         LOGGER.info("使用采集后端 %s", name)
         return backend
-    raise RuntimeError("没有可用的屏幕采集后端")
+    # 三个后端都失败时，最终的报错要带上最后一次失败的原因（FFmpeg 的退出码
+    # 与 stderr 就在里面），否则用户只看到一句「没有可用的屏幕采集后端」，
+    # 无从知道是尺寸越界、驱动缺失还是权限问题。
+    detail = f"：{last_error}" if last_error is not None else ""
+    raise RuntimeError(f"没有可用的屏幕采集后端{detail}") from last_error
 ```
 
 - [ ] **Step 4: 运行测试确认通过**
@@ -5460,6 +5793,13 @@ def test_split_packet_rejects_a_limit_smaller_than_the_header() -> None:
         split_packet(b"", max_size=VIDEO_HEADER_SIZE)
 
 
+def test_video_packet_tolerates_a_negative_timestamp() -> None:
+    """负时间戳不能把 struct 炸掉 —— 发送热路径不能被一个英文异常打断。"""
+    frame = MirrorFrame("frame", KEYFRAME_PAYLOAD, True, -1)
+    packet = build_video_packet(frame, 320, 240)
+    assert struct.unpack_from("<Q", packet, 8)[0] == 0xFFFFFFFFFFFFFFFF
+
+
 def test_video_stream_splits_oversized_frames() -> None:
     """视频流要把超大的视频包切开，否则 RTSP interleaved 装不下。"""
     payload = b"\x01" * (MAX_VIDEO_PACKET_SIZE + 100)
@@ -5778,7 +6118,9 @@ def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes:
     header[4] = KIND_CODEC if frame.kind == "codec" else KIND_DATA
     header[5] = FLAG_KEYFRAME if frame.keyframe else 0
     header[6:8] = SUBTYPE_H264
-    struct.pack_into("<Q", header, 8, frame.timestamp_ms)
+    # 时间戳字段是无符号 64 位：万一上游递来个负数，也要能写进去 ——
+    # 不能让 struct 抛一个英文的 struct.error 把发送热路径打断。
+    struct.pack_into("<Q", header, 8, frame.timestamp_ms & 0xFFFFFFFFFFFFFFFF)
     struct.pack_into("<ff", header, 16, float(width), float(height))
     return bytes(header) + frame.payload
 
@@ -5869,8 +6211,8 @@ from __future__ import annotations
 
 import pytest
 
-from castbridge.core.cli import build_parser, main
-from castbridge.core.discovery import parse_txt_record
+from castbridge.core.cli import SERVICE_SUFFIX, build_parser, main
+from castbridge.core.discovery import SERVICE_TYPE, parse_txt_record
 
 
 def test_parser_has_expected_subcommands() -> None:
@@ -5954,6 +6296,14 @@ def test_send_matches_device_name_containing_dots(
     assert "不支持" in capsys.readouterr().out
 
 
+def test_service_suffix_is_derived_from_the_discovery_module() -> None:
+    """服务后缀必须由 discovery 的 SERVICE_TYPE 派生，不能两处各写一份。
+
+    两份字面量改一处漏一处，设备名匹配就会静默失配。
+    """
+    assert SERVICE_SUFFIX == "." + SERVICE_TYPE
+
+
 def test_doctor_runs_and_returns_zero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -5998,7 +6348,7 @@ import platform
 import shutil
 import sys
 
-from castbridge.core.discovery import AirPlayReceiver, discover
+from castbridge.core.discovery import SERVICE_TYPE, AirPlayReceiver, discover
 from castbridge.core.logging import get_logger, setup_logging
 from castbridge.sender.encoder import probe_encoders
 
@@ -6066,8 +6416,10 @@ def _cmd_doctor() -> int:
 
 
 # mDNS 实例名的服务后缀。实例名本身**允许含点号**（RFC 6763 §4.1），
-# 所以要按这个已知后缀剥离，不能按第一个点切。
-SERVICE_SUFFIX = "._airplay._tcp.local."
+# 所以要按这个已知后缀剥离，不能按第一个点切。后缀由 discovery 的
+# SERVICE_TYPE 派生 —— 两处各写一份字面量，改一处漏一处就会让设备名匹配
+# 静默失配。
+SERVICE_SUFFIX = "." + SERVICE_TYPE
 
 
 def _matches_device(item: AirPlayReceiver, device: str) -> bool:
@@ -6146,4 +6498,3125 @@ Expected: PASS（8 passed）
 ```bash
 git add castbridge/core/cli.py tests/unit/test_cli.py
 git commit -m "feat(cli): 新增 scan/doctor/send 命令行骨架"
+```
+
+---
+
+### Task 16: 最终审查修复轮（发布阻塞项）
+
+**来源**：M0+M1 的**最终全分支审查**（审查范围 `7fcde8d..738223b`）给出的 4 个 Important
+与 9 个裁定升级的 Minor。本轮只处理**发布阻塞**的那几条 —— 审查结论里明确写着「不做就不该推」。
+
+**本轮要修的发现**
+
+| 编号 | 位置 | 问题 | 改法 |
+|---|---|---|---|
+| I-1 | `tests/unit/test_encoder.py`、`.github/workflows/ci.yml` | 托管 runner 的 PATH 上**没有 FFmpeg**，而 `probe_encoders()` 第一步是 `shutil.which(ffmpeg)`，找不到就直接返回空列表 —— 那条用例断言的是 `["h264_qsv","h264_mf","libx264"]`，于是**两个 CI job 当场变红** | 用例里同时 monkeypatch `shutil.which`，让它不依赖运行环境；两个 job 都显式装 FFmpeg（`continue-on-error`，装不上也不该让流水线红） |
+| I-2 | `castbridge/sender/protocol/flv.py`、`castbridge/sender/media/frames.py` | FLV 时间戳按**有符号**处理，超过 2**31 毫秒（约 24.85 天）就变成负数，一路带到发送热路径，把视频包的无符号 64 位时间戳字段炸成一个英文的 `struct.error` | FLV 时间戳按**无符号**读；合成时间偏移算出的负 pts 夹到 0；写包时再掩一层 `& 0xFFFFFFFFFFFFFFFF` |
+| M-5 | `castbridge/sender/protocol/seal.py` | 计数器越界时 struct 抛英文的 `struct.error` —— 那种异常不继承 `ValueError`，调用方既接不住也看不懂 | 计数器取值统一走 `_counter_bytes()`，越界抛 `ValueError`、非整数抛 `TypeError`，都是中文说明 |
+| M-6 | `tests/unit/test_seal.py` | 没有断言 tag 落在尾部 16 字节 —— 线格式写错了也测不出来 | 补一条断言：尾部 16 字节就是 Poly1305 tag，总长 = 8 + 密文 + 16 |
+| M-7 | `castbridge/core/discovery.py` | `_parse_features` 的 docstring 声称支持「裸十六进制」，但 `int(raw, 0)` 把 `"4001"` 当**十进制**（4001 而不是 0x4001），文档是错的 | 只改 docstring 说清真实行为；**行为不动**（真实设备发的是 `0x` 前缀或十进制） |
+| M-8 | `castbridge/sender/protocol/flv.py` | `write_video_tag` 的序列结束包落在帧间分支（首字节 `0x27`），而 FLV 规范与 FFmpeg 实测都是 `0x17` | 序列结束包按关键帧帧类型写（`0x17`）。实测依据：FFmpeg 真实产出的 FLV 里，视频 tag 依次是 `0x17/0`、`0x17/1`、`0x27/1`、`0x27/1`、`0x17/2` |
+| M-9 | `.gitattributes`（新增） | 仓库 `core.autocrlf=true` 却没有 `.gitattributes`，Windows 重新 checkout 会得到 CRLF 工作区，破坏本项目「计划代码块 ↔ 工作区文件逐字节对拍」的纪律 | 加 `.gitattributes`：`* text=auto eol=lf` |
+
+**本轮要动的文件**（内容以本节为准；同样的内容也已回填到各自原任务段）：
+
+
+`castbridge/sender/protocol/flv.py`：
+
+```python
+# SPDX-License-Identifier: MIT
+#
+# 本文件改编自 MirrorBridge (https://github.com/draczer01/mirrorbridge) 的
+# mirrorbridge/mirror/flv.py。
+#
+# 原文件许可声明（MIT License）：
+#
+# Copyright (c) 2026 MirrorBridge contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+# 改编内容：模块路径与包结构、模块与函数 docstring 译为中文、
+# Optional[X] 标注改为 X | None、VideoTag 改为 @dataclass(frozen=True)、
+# 补充测试与使用说明。
+"""FLV 容器的读写。
+
+AirPlay 镜像的视频不是裸 H.264，而是包在 FLV 里：每个 tag 自带长度，帧到齐即可用，
+不用等下一帧来判定边界。tag 还带毫秒时间戳、关键帧标志，开头处带 FFmpeg 写出的 avcC。
+
+布局（Adobe FLV 10.1, E.4）：9 字节头 "FLV" 01 flags offset，随后每个 tag 为
+PreviousTagSize(u32) + type(8 音频 / 9 视频 / 18 脚本) + data size(u24) +
+timestamp(u24 + 高位字节) + stream id(u24) + data。
+视频 tag 的 data 以帧类型与 codec(7=AVC) 开头，再是 AVCPacketType
+(0=avcC, 1=NAL 单元, 2=序列结束) 与 composition time offset(SI24, 毫秒)。
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+TAG_VIDEO = 9
+CODEC_AVC = 7
+CONFIG, FRAME, END = "config", "frame", "end"
+_ENHANCED_KINDS = {0: CONFIG, 1: FRAME, 2: END, 3: FRAME}
+
+
+class FlvError(ValueError):
+    """流不是带 H.264 的 FLV。"""
+
+
+@dataclass(frozen=True)
+class VideoTag:
+    """一个已解出的视频 tag。"""
+
+    kind: str
+    dts_ms: int
+    pts_ms: int
+    keyframe: bool
+    data: bytes
+
+
+def _si24(data: bytes) -> int:
+    value = int.from_bytes(data, "big")
+    return value - (1 << 24) if value & 0x800000 else value
+
+
+def _pts(timestamp: int, cts: bytes) -> int:
+    """由 dts 与合成时间偏移算出 pts；算出来的负数一律夹到 0。
+
+    FLV 里只有合成时间偏移是有符号的（24 位），时间戳本身是无符号的。
+    偏移大到把 pts 推成负数时，负的显示时刻既没有意义也没有地方能表示 ——
+    夹到 0 才不会把负数一路带到下游的时间戳字段里。
+    """
+    value = timestamp + _si24(cts)
+    return value if value > 0 else 0
+
+
+def _video_tag(data: bytes, timestamp: int) -> VideoTag | None:
+    first = data[0]
+    if first & 0x80:
+        keyframe = (first >> 4) & 0x07 == 1
+        packet = first & 0x0F
+        if data[1:5] != b"avc1":
+            raise FlvError(f"FFmpeg 发来的是 {bytes(data[1:5])!r}，不是 H.264")
+        kind = _ENHANCED_KINDS.get(packet)
+        if kind is None:
+            return None
+        if packet == 1:
+            return VideoTag(kind, timestamp, _pts(timestamp, data[5:8]), keyframe, data[8:])
+        return VideoTag(kind, timestamp, timestamp, keyframe, data[5:])
+    if first & 0x0F != CODEC_AVC:
+        raise FlvError(f"FLV 视频 codec 是 {first & 0x0F}，不是 H.264")
+    if len(data) < 5:
+        return None
+    keyframe = first >> 4 == 1
+    kind = {0: CONFIG, 1: FRAME, 2: END}.get(data[1])
+    if kind is None:
+        return None
+    return VideoTag(kind, timestamp, _pts(timestamp, data[2:5]), keyframe, data[5:])
+
+
+class FlvReader:
+    """喂入字节流，每凑齐一个 tag 就返回。"""
+
+    def __init__(self) -> None:
+        """创建一个空的读取器。"""
+        self._buf = bytearray()
+        self._header_done = False
+        self.tags = 0
+
+    def feed(self, chunk: bytes) -> list[VideoTag]:
+        """喂入字节流，每凑齐一个 tag 就返回。"""
+        self._buf += chunk
+        out: list[VideoTag] = []
+        buf = self._buf
+        pos = 0
+        if not self._header_done:
+            if len(buf) < 9:
+                return out
+            if buf[:3] != b"FLV":
+                raise FlvError("流没有以 FLV 头开始")
+            pos = struct.unpack_from(">I", buf, 5)[0] + 4
+            if len(buf) < pos:
+                return out
+            self._header_done = True
+        while len(buf) - pos >= 11:
+            kind = buf[pos] & 0x1F
+            size = int.from_bytes(buf[pos + 1 : pos + 4], "big")
+            if len(buf) - pos < 11 + size + 4:
+                break
+            # FLV 的时间戳是**无符号**的：24 位低字节 + 1 字节高位扩展，
+            # 合起来是 32 位无符号毫秒。曾按有符号处理，超过 2**31 毫秒
+            # （约 24.85 天）就被当成负数，一路带到发送热路径上炸掉。
+            timestamp = int.from_bytes(buf[pos + 4 : pos + 7], "big") | (buf[pos + 7] << 24)
+            data = bytes(buf[pos + 11 : pos + 11 + size])
+            pos += 11 + size + 4
+            self.tags += 1
+            if kind == TAG_VIDEO and data:
+                tag = _video_tag(data, timestamp)
+                if tag is not None:
+                    out.append(tag)
+        if pos:
+            del buf[:pos]
+        return out
+
+
+def write_header() -> bytes:
+    """只有视频轨的 FLV 头。"""
+    return b"FLV\x01\x01" + struct.pack(">I", 9) + struct.pack(">I", 0)
+
+
+def write_video_tag(
+    kind: str, timestamp_ms: int, data: bytes, keyframe: bool = False, cts_ms: int = 0
+) -> bytes:
+    """一个 AVC 视频 tag 及其 PreviousTagSize。"""
+    packet = {CONFIG: 0, FRAME: 1, END: 2}[kind]
+    # 视频 tag 首字节 = 帧类型(高 4 位) | codec id(低 4 位)。序列结束包
+    # （AVCVideoPacketType=2）按 FLV 规范要用帧类型 1，实测 FFmpeg 写出来的
+    # 也是 0x17；当成帧间帧（0x27）会让一部分解复用器不认这个 tag。
+    frame_type = 0x10 if (keyframe or kind in (CONFIG, END)) else 0x20
+    body = bytes([frame_type | CODEC_AVC, packet])
+    body += (cts_ms & 0xFFFFFF).to_bytes(3, "big") + data
+    ts = timestamp_ms & 0xFFFFFFFF
+    header = bytes([TAG_VIDEO]) + len(body).to_bytes(3, "big") + (ts & 0xFFFFFF).to_bytes(3, "big")
+    header += bytes([ts >> 24]) + b"\x00\x00\x00"
+    return header + body + struct.pack(">I", 11 + len(body))
+```
+
+`tests/unit/test_flv.py`：
+
+```python
+from castbridge.sender.protocol.flv import (
+    FlvError,
+    FlvReader,
+    VideoTag,
+    write_header,
+    write_video_tag,
+)
+
+
+def test_reader_returns_config_then_frame() -> None:
+    """应依次解出 config 与 frame 两个视频 tag。"""
+    stream = write_header()
+    stream += write_video_tag("config", 0, b"\x01\x64\x00\x1f", keyframe=True)
+    stream += write_video_tag("frame", 33, b"\x00\x00\x00\x02\x65", keyframe=True)
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert [tag.kind for tag in tags] == ["config", "frame"]
+    assert tags[0].data == b"\x01\x64\x00\x1f"
+    assert tags[1].keyframe is True
+    assert reader.tags == 2
+
+
+def test_reader_handles_partial_chunks() -> None:
+    """逐字节喂入也应解出完整的 tag。"""
+    stream = write_header() + write_video_tag("frame", 40, b"\xaa\xbb", keyframe=True)
+    reader = FlvReader()
+    collected = []
+    for index in range(len(stream)):
+        collected.extend(reader.feed(stream[index : index + 1]))
+    assert len(collected) == 1
+    assert collected[0].data == b"\xaa\xbb"
+    assert collected[0].dts_ms == 40
+
+
+def test_non_frame_tag_is_ignored() -> None:
+    """只有文件头时不应产出任何 tag。"""
+    reader = FlvReader()
+    assert reader.feed(write_header()) == []
+
+
+def test_reader_rejects_non_flv_stream() -> None:
+    """不是 FLV 开头的流必须抛 FlvError。"""
+    reader = FlvReader()
+    try:
+        reader.feed(b"NOTFLV\x00\x00\x00\x09")
+    except FlvError:
+        return
+    raise AssertionError("应当抛出 FlvError")
+
+
+def test_video_tag_dataclass_defaults() -> None:
+    """VideoTag 的字段应按位置顺序保存。"""
+    tag = VideoTag("frame", 1, 2, False, b"x")
+    assert tag.pts_ms == 2
+    assert tag.keyframe is False
+
+
+def test_reader_keeps_timestamps_unsigned() -> None:
+    """FLV 的时间戳是无符号的：超过 2**31 毫秒（约 24.85 天）不能变成负数。
+
+    负时间戳会一路带到发送热路径，把视频包的无符号 64 位时间戳字段炸掉。
+    """
+    stream = (
+        write_header()
+        + write_video_tag("frame", 0x80000000, b"\xaa\xbb", keyframe=True)
+    )
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert len(tags) == 1
+    assert tags[0].dts_ms == 0x80000000
+    assert tags[0].pts_ms == 0x80000000
+
+
+def test_reader_clamps_a_negative_composition_offset() -> None:
+    """合成时间偏移把 pts 推成负数时要夹到 0，不能把负数带到下游。"""
+    stream = (
+        write_header()
+        + write_video_tag(
+            "frame", 0, b"\x00\x00\x00\x02\x65", keyframe=True, cts_ms=-100
+        )
+    )
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert len(tags) == 1
+    assert tags[0].pts_ms == 0
+
+
+def test_end_tag_uses_the_keyframe_frame_type() -> None:
+    """序列结束包的帧类型字节必须是 0x17（FFmpeg 实测就是这么写的）。
+
+    tag 布局：11 字节 tag 头 + 1 字节帧类型/codec + 1 字节 AVCVideoPacketType。
+    """
+    tag = write_video_tag("end", 0, b"")
+    assert tag[11] == 0x17
+    assert tag[12] == 2
+```
+
+`castbridge/sender/media/frames.py`：
+
+```python
+"""把编码器的 FLV 字节流变成 AirPlay 镜像要的视频包。
+
+编码器（FFmpeg）吐出来的是 FLV。FLV 视频 tag 的负载本身就是 AirPlay 镜像要的
+AVCC 格式（4 字节长度前缀的 NAL 序列），所以这里要做的只是把 FLV 的外皮拆掉：
+开头那个 config tag 给出 avcC（里面有 SPS/PPS），之后的每个 frame tag 就是一帧。
+
+视频包的形态参考 MirrorBridge（MIT，https://github.com/draczer01/mirrorbridge）
+的镜像视频包：128 字节头 + 负载。头的字段依次是负载长度(u32 LE)、类型、标志、
+子类型、时间戳、宽高（各 4 字节 float32 LE），其余是保留区。类型 1 是 codec 包
+（负载是 avcC），类型 0 是数据包（负载是 AVCC 序列），标志的 0x10 位表示关键帧。
+
+本文件是全新实现，没有复制 MirrorBridge 的代码；上面的链接只是说明线格式的来源。
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+from castbridge.sender.protocol.flv import FlvReader
+from castbridge.sender.protocol.rtsp import MAX_INTERLEAVED_PAYLOAD
+
+VIDEO_HEADER_SIZE = 128
+KIND_DATA = 0
+KIND_CODEC = 1
+SUBTYPE_H264 = b"\x16\x01"
+FLAG_KEYFRAME = 0x10
+
+# 密封一帧要多出 24 字节：8 字节计数器前缀（SealedFrame.to_bytes 里的
+# struct.pack(">Q", counter)）+ 16 字节 ChaCha20-Poly1305 tag。
+SEALED_OVERHEAD = 24
+
+# 一个视频包最多能有多大：RTSP interleaved 的长度字段是 16 位（65535 字节），
+# 密封还要占 SEALED_OVERHEAD 字节。真实分辨率下这个上限一定会被碰到 ——
+# 实测 1080p@60fps/15Mbps 的关键帧最大 982,033 字节、单 NAL 最大 130,370 字节。
+MAX_VIDEO_PACKET_SIZE = MAX_INTERLEAVED_PAYLOAD - SEALED_OVERHEAD
+
+
+@dataclass(frozen=True)
+class MirrorFrame:
+    """一个待发送的视频包的内容。"""
+
+    kind: str
+    payload: bytes
+    keyframe: bool
+    timestamp_ms: int
+
+
+class FrameSource:
+    """把编码器的 FLV 字节流拆成一个个视频包。"""
+
+    def __init__(self) -> None:
+        """创建一个空的帧源。"""
+        self._reader = FlvReader()
+
+    def feed(self, chunk: bytes) -> list[MirrorFrame]:
+        """喂入编码器吐出的字节，返回这批凑齐的视频包。"""
+        frames: list[MirrorFrame] = []
+        for tag in self._reader.feed(chunk):
+            if tag.kind == "config":
+                frames.append(MirrorFrame("codec", tag.data, True, tag.pts_ms))
+            elif tag.kind == "frame":
+                frames.append(MirrorFrame("frame", tag.data, tag.keyframe, tag.pts_ms))
+        return frames
+
+
+def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes:
+    """把一个视频包封成 128 字节头 + 负载。"""
+    header = bytearray(VIDEO_HEADER_SIZE)
+    struct.pack_into("<I", header, 0, len(frame.payload))
+    header[4] = KIND_CODEC if frame.kind == "codec" else KIND_DATA
+    header[5] = FLAG_KEYFRAME if frame.keyframe else 0
+    header[6:8] = SUBTYPE_H264
+    # 时间戳字段是无符号 64 位：万一上游递来个负数，也要能写进去 ——
+    # 不能让 struct 抛一个英文的 struct.error 把发送热路径打断。
+    struct.pack_into("<Q", header, 8, frame.timestamp_ms & 0xFFFFFFFFFFFFFFFF)
+    struct.pack_into("<ff", header, 16, float(width), float(height))
+    return bytes(header) + frame.payload
+
+
+def split_packet(packet: bytes, max_size: int = MAX_VIDEO_PACKET_SIZE) -> list[bytes]:
+    """把一个视频包切成能塞进 RTSP interleaved 的若干块。
+
+    切分只发生在**整包字节流**上：接收方先读 128 字节的头（偏移 0 是逻辑负载的
+    总长度），再按总长度把后续字节攒齐 —— 与真机「独立视频连接」上的读法一致。
+    """
+    if max_size <= VIDEO_HEADER_SIZE:
+        raise ValueError(
+            f"单块上限 {max_size} 字节连 {VIDEO_HEADER_SIZE} 字节的头都装不下"
+        )
+    if len(packet) <= max_size:
+        return [packet]
+    return [
+        packet[start : start + max_size]
+        for start in range(0, len(packet), max_size)
+    ]
+
+
+class VideoStream:
+    """把编码器的字节流变成可以直接送进会话的视频包。"""
+
+    def __init__(self, width: int, height: int) -> None:
+        """记录画面尺寸。"""
+        self.width = width
+        self.height = height
+        self._source = FrameSource()
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        """喂入编码器吐出的字节，返回这批可以送出的视频包字节块。
+
+        一个视频包超过 RTSP interleaved 的上限时会被切成多块 —— 接收方按 128 字节
+        头里的逻辑负载总长度重新拼回去。
+        """
+        blocks: list[bytes] = []
+        for frame in self._source.feed(chunk):
+            blocks.extend(
+                split_packet(build_video_packet(frame, self.width, self.height))
+            )
+        return blocks
+```
+
+`tests/unit/test_frames.py`：
+
+```python
+"""视频帧源与视频包封装的测试。"""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+from castbridge.sender.media.frames import (
+    FLAG_KEYFRAME,
+    KIND_CODEC,
+    KIND_DATA,
+    MAX_VIDEO_PACKET_SIZE,
+    SUBTYPE_H264,
+    VIDEO_HEADER_SIZE,
+    FrameSource,
+    MirrorFrame,
+    VideoStream,
+    build_video_packet,
+    split_packet,
+)
+from castbridge.sender.protocol.flv import write_header, write_video_tag
+from castbridge.sender.protocol.h264 import build_avcc, parse_avcc
+
+# 由 FFmpeg (libx264, 320x240, ultrafast) 实际产出的 SPS/PPS
+SPS = bytes.fromhex("67f4000b91968141fb0110000003001000000300a8f142aa00")
+PPS = bytes.fromhex("68ce0f1920")
+
+# 一个关键帧的 AVCC 负载：4 字节长度前缀 + 一个 IDR NAL
+KEYFRAME_PAYLOAD = b"\x00\x00\x00\x03\x65\x88\x84"
+
+
+def _flv() -> bytes:
+    """一段 FLV：先是 avcC，再一个关键帧。"""
+    return (
+        write_header()
+        + write_video_tag("config", 0, build_avcc(SPS, PPS))
+        + write_video_tag("frame", 0, KEYFRAME_PAYLOAD, keyframe=True)
+    )
+
+
+def test_frame_source_splits_codec_and_frames() -> None:
+    """帧源要把 avcC 与每个视频帧分开吐出来。"""
+    frames = FrameSource().feed(_flv())
+    assert [frame.kind for frame in frames] == ["codec", "frame"]
+    assert frames[0].payload == build_avcc(SPS, PPS)
+    assert frames[1].payload == KEYFRAME_PAYLOAD
+    assert frames[1].keyframe is True
+
+
+def test_frame_source_codec_payload_parses_as_avcc() -> None:
+    """codec 包的负载必须能被解析成 avcC，拿到 SPS/PPS 与分辨率。"""
+    frames = FrameSource().feed(_flv())
+    config = parse_avcc(frames[0].payload)
+    assert config.sps == SPS
+    assert config.pps == PPS
+    assert (config.width, config.height) == (320, 240)
+
+
+def test_frame_source_ignores_end_tag() -> None:
+    """序列结束标记不是一帧，不该被吐出来。"""
+    frames = FrameSource().feed(_flv() + write_video_tag("end", 33, b""))
+    assert [frame.kind for frame in frames] == ["codec", "frame"]
+
+
+def test_video_packet_header_layout() -> None:
+    """视频包的头：长度、类型、标志、子类型、时间戳、宽高。"""
+    frame = MirrorFrame("frame", KEYFRAME_PAYLOAD, True, 1234)
+    packet = build_video_packet(frame, 320, 240)
+    assert len(packet) == VIDEO_HEADER_SIZE + len(KEYFRAME_PAYLOAD)
+    assert struct.unpack_from("<I", packet, 0)[0] == len(KEYFRAME_PAYLOAD)
+    assert packet[4] == KIND_DATA
+    assert packet[5] == FLAG_KEYFRAME
+    assert packet[6:8] == SUBTYPE_H264
+    assert struct.unpack_from("<Q", packet, 8)[0] == 1234
+    assert struct.unpack_from("<ff", packet, 16) == (320.0, 240.0)
+    assert packet[VIDEO_HEADER_SIZE:] == KEYFRAME_PAYLOAD
+
+
+def test_video_packet_codec_kind() -> None:
+    """codec 包用类型 1。"""
+    frame = MirrorFrame("codec", build_avcc(SPS, PPS), True, 0)
+    packet = build_video_packet(frame, 320, 240)
+    assert packet[4] == KIND_CODEC
+    assert packet[5] == FLAG_KEYFRAME
+
+
+def test_video_stream_returns_ready_to_send_packets() -> None:
+    """视频流直接把编码器的字节变成可以送出的包。"""
+    packets = VideoStream(width=320, height=240).feed(_flv())
+    assert len(packets) == 2
+    assert packets[0][4] == KIND_CODEC
+    assert packets[1][4] == KIND_DATA
+
+
+def test_split_packet_keeps_a_small_packet_whole() -> None:
+    """装得下的时候不该切。"""
+    packet = build_video_packet(MirrorFrame("frame", KEYFRAME_PAYLOAD, True, 1), 320, 240)
+    assert split_packet(packet) == [packet]
+
+
+def test_split_packet_cuts_an_oversized_packet() -> None:
+    """超上限的包要按上限切开，而且拼回去与原包逐字节相同。"""
+    payload = b"\x5a" * (MAX_VIDEO_PACKET_SIZE + 123)
+    packet = build_video_packet(MirrorFrame("frame", payload, True, 1), 320, 240)
+    blocks = split_packet(packet)
+    assert len(blocks) == 2
+    assert all(len(block) <= MAX_VIDEO_PACKET_SIZE for block in blocks)
+    assert b"".join(blocks) == packet
+
+
+def test_split_packet_rejects_a_limit_smaller_than_the_header() -> None:
+    """上限连 128 字节的头都装不下时要报错。"""
+    with pytest.raises(ValueError):
+        split_packet(b"", max_size=VIDEO_HEADER_SIZE)
+
+
+def test_video_packet_tolerates_a_negative_timestamp() -> None:
+    """负时间戳不能把 struct 炸掉 —— 发送热路径不能被一个英文异常打断。"""
+    frame = MirrorFrame("frame", KEYFRAME_PAYLOAD, True, -1)
+    packet = build_video_packet(frame, 320, 240)
+    assert struct.unpack_from("<Q", packet, 8)[0] == 0xFFFFFFFFFFFFFFFF
+
+
+def test_video_stream_splits_oversized_frames() -> None:
+    """视频流要把超大的视频包切开，否则 RTSP interleaved 装不下。"""
+    payload = b"\x01" * (MAX_VIDEO_PACKET_SIZE + 100)
+    flv = write_header() + write_video_tag("frame", 0, payload, keyframe=True)
+    blocks = VideoStream(width=320, height=240).feed(flv)
+    assert len(blocks) == 2
+    assert all(len(block) <= MAX_VIDEO_PACKET_SIZE for block in blocks)
+```
+
+`castbridge/sender/protocol/seal.py`：
+
+```python
+"""会话密钥派生与 ChaCha20-Poly1305 密封。
+
+AirPlay 镜像的每帧都用「计数器派生的 nonce」加密，接收方按同一计数器解密。
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+from cryptography.hazmat.primitives.hashes import SHA256
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+KEY_LENGTH = 32
+NONCE_LENGTH = 12
+TAG_LENGTH = 16
+
+
+def derive_session_key(shared_secret: bytes, salt: bytes, info: bytes) -> bytes:
+    """由 pair-verify 的共享密钥派生会话密钥。"""
+    return HKDF(
+        algorithm=SHA256(),
+        length=KEY_LENGTH,
+        salt=salt,
+        info=info,
+    ).derive(shared_secret)
+
+
+def _counter_bytes(counter: int) -> bytes:
+    """把计数器编成 8 字节大端；非法值在这里就被挡住。
+
+    计数器必须是 0..2**64-1 的整数。越界时 struct 抛的是英文的 struct.error，
+    那种异常既不继承 ValueError、也没有中文说明，调用方既接不住也看不懂。
+    """
+    if isinstance(counter, bool) or not isinstance(counter, int):
+        raise TypeError(f"计数器必须是整数，收到 {type(counter).__name__}")
+    if not 0 <= counter <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"计数器必须在 0 到 2**64-1 之间，收到 {counter}")
+    return struct.pack(">Q", counter)
+
+
+def _nonce(counter: int) -> bytes:
+    """计数器转 12 字节 nonce：4 字节零 + 8 字节大端计数器。"""
+    return b"\x00" * 4 + _counter_bytes(counter)
+
+
+@dataclass(frozen=True)
+class SealedFrame:
+    """一帧密封后的数据。"""
+
+    counter: int
+    ciphertext: bytes
+    tag: bytes
+
+    def to_bytes(self) -> bytes:
+        """序列化为 counter||ciphertext||tag 的连续字节。"""
+        return _counter_bytes(self.counter) + self.ciphertext + self.tag
+
+    @staticmethod
+    def from_bytes(data: bytes) -> SealedFrame:
+        """从 counter||ciphertext||tag 的连续字节还原。"""
+        if len(data) < 8 + TAG_LENGTH:
+            raise ValueError("密封数据过短")
+        counter = struct.unpack_from(">Q", data, 0)[0]
+        tag = data[-TAG_LENGTH:]
+        ciphertext = data[8:-TAG_LENGTH]
+        return SealedFrame(counter, ciphertext, tag)
+
+
+class Sealer:
+    """按帧计数器密封与解封。
+
+    安全前置条件：同一把密钥下，计数器必须**严格单调递增**且不得回绕。
+    nonce 完全由计数器派生，同一计数器用两次会让两次密封产生完全相同的密文，
+    构成 two-time-pad 泄露。计数器由调用方（发送会话）负责保证。
+    """
+
+    def __init__(self, key: bytes) -> None:
+        """用 32 字节会话密钥创建密封器。"""
+        if len(key) != KEY_LENGTH:
+            raise ValueError(f"密钥必须是 {KEY_LENGTH} 字节，收到 {len(key)}")
+        self._aead = ChaCha20Poly1305(key)
+
+    def seal(self, plaintext: bytes, counter: int) -> SealedFrame:
+        """密封一帧；counter 在同一密钥下必须严格单调递增。"""
+        sealed = self._aead.encrypt(_nonce(counter), plaintext, None)
+        return SealedFrame(counter, sealed[:-TAG_LENGTH], sealed[-TAG_LENGTH:])
+
+    def open(self, sealed: SealedFrame) -> bytes:
+        """解封一帧；密文或计数器不匹配时抛 InvalidTag。"""
+        return self._aead.decrypt(
+            _nonce(sealed.counter), sealed.ciphertext + sealed.tag, None
+        )
+
+    def seal_raw(self, plaintext: bytes, counter: int) -> bytes:
+        """密封并序列化成 counter||ciphertext||tag；counter 同样必须单调递增。"""
+        return self.seal(plaintext, counter).to_bytes()
+```
+
+`tests/unit/test_seal.py`：
+
+```python
+import pytest
+from cryptography.exceptions import InvalidTag
+
+from castbridge.sender.protocol.seal import (
+    SealedFrame,
+    Sealer,
+    derive_session_key,
+)
+
+
+def test_derive_session_key_is_deterministic() -> None:
+    """同样的输入必须派生出同样的 32 字节密钥。"""
+    key_a = derive_session_key(b"secret", b"salt", b"info")
+    key_b = derive_session_key(b"secret", b"salt", b"info")
+    assert key_a == key_b
+    assert len(key_a) == 32
+
+
+def test_derive_session_key_depends_on_all_inputs() -> None:
+    """共享密钥、salt、info 任一变化都必须派生出不同的密钥。"""
+    base = derive_session_key(b"secret", b"salt", b"info")
+    assert derive_session_key(b"other", b"salt", b"info") != base
+    assert derive_session_key(b"secret", b"other", b"info") != base
+    assert derive_session_key(b"secret", b"salt", b"other") != base
+
+
+def test_seal_open_roundtrip() -> None:
+    """密封后应能原样解封。"""
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"hello airplay", 1)
+    assert sealer.open(sealed) == b"hello airplay"
+
+
+def test_sealed_frame_carries_counter() -> None:
+    """密封帧要带着计数器，且能原样序列化往返。"""
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"data", 7)
+    assert sealed.counter == 7
+    assert SealedFrame.from_bytes(sealed.to_bytes()).counter == 7
+
+
+def test_open_rejects_tampered_ciphertext() -> None:
+    """密文被篡改必须抛 InvalidTag。"""
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"hello", 1)
+    broken = SealedFrame(sealed.counter, b"X" + sealed.ciphertext[1:], sealed.tag)
+    try:
+        sealer.open(broken)
+    except InvalidTag:
+        return
+    raise AssertionError("应当抛出 InvalidTag")
+
+
+def test_open_rejects_wrong_counter() -> None:
+    """计数器不对必须抛 InvalidTag。"""
+    sealer = Sealer(b"k" * 32)
+    sealed = sealer.seal(b"hello", 1)
+    try:
+        sealer.open(SealedFrame(2, sealed.ciphertext, sealed.tag))
+    except InvalidTag:
+        return
+    raise AssertionError("应当抛出 InvalidTag")
+
+
+def test_seal_raw_is_prefixed_with_counter() -> None:
+    """连续字节形式必须是 counter 开头。"""
+    sealer = Sealer(b"k" * 32)
+    raw = sealer.seal_raw(b"abc", 9)
+    assert int.from_bytes(raw[:8], "big") == 9
+    assert len(raw) > 8
+
+
+def test_seal_raw_puts_the_tag_in_the_last_16_bytes() -> None:
+    """Poly1305 tag 必须落在最后 16 字节 —— 接收端就是从尾部切它的。"""
+    sealer = Sealer(b"k" * 32)
+    raw = sealer.seal_raw(b"abc", 9)
+    assert len(raw) == 8 + len(b"abc") + 16
+    assert raw[-16:] == SealedFrame.from_bytes(raw).tag
+
+
+def test_seal_rejects_a_counter_out_of_range() -> None:
+    """计数器越界必须抛 ValueError，而不是 struct 抛的英文异常。"""
+    sealer = Sealer(b"k" * 32)
+    with pytest.raises(ValueError):
+        sealer.seal(b"data", -1)
+    with pytest.raises(ValueError):
+        sealer.seal(b"data", 1 << 64)
+```
+
+`tests/unit/test_encoder.py`：
+
+```python
+import subprocess
+
+import pytest
+
+from castbridge.sender.encoder import (
+    ENCODER_CANDIDATES,
+    EncodeParams,
+    build_capture_command,
+    build_encode_command,
+    parse_encoder_list,
+    probe_encoders,
+)
+
+
+def test_encoder_candidates_order_is_fixed() -> None:
+    """候选编码器的顺序是固定的。"""
+    assert ENCODER_CANDIDATES == ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")
+
+
+def test_build_encode_command_uses_zero_latency_flags() -> None:
+    """编码命令行要有低延迟参数、正确分辨率与码率，并输出 FLV 到管道。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_qsv"
+    )
+    command = build_encode_command(params)
+    joined = " ".join(command)
+    assert "-tune" in command and "zerolatency" in command
+    assert "-bf" in command and "0" in command
+    assert command[-3:] == ["-f", "flv", "pipe:1"]
+    assert "h264_qsv" in joined
+    assert "1920x1080" in joined
+    assert "15000k" in joined
+
+
+def test_build_encode_command_libx264_uses_preset() -> None:
+    """libx264 要用 ultrafast + zerolatency。"""
+    params = EncodeParams(
+        width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="libx264"
+    )
+    command = build_encode_command(params)
+    assert "ultrafast" in command
+    assert "zerolatency" in command
+
+
+def test_build_encode_command_nvenc_avoids_zerolatency() -> None:
+    """h264_nvenc 不认 zerolatency（FFmpeg 会直接报错退出），要用 p1 + ll。"""
+    params = EncodeParams(
+        width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="h264_nvenc"
+    )
+    command = build_encode_command(params)
+    assert "zerolatency" not in command
+    assert "p1" in command
+    assert "ll" in command
+
+
+def test_build_encode_command_rejects_unknown_encoder() -> None:
+    """未知编码器必须抛 ValueError，不能直接丢给 FFmpeg。"""
+    params = EncodeParams(
+        width=1280, height=720, fps=30, bitrate_kbps=6000, encoder="h264_bogus"
+    )
+    try:
+        build_encode_command(params)
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_parse_encoder_list_matches_ffmpeg_output() -> None:
+    """要按 FFmpeg 的真实输出格式来匹配编码器名。"""
+    text = (
+        " Encoders:\n"
+        " V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n"
+        " V..... h264_qsv             H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+        " V..... libx264              libx264 H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+    )
+    assert parse_encoder_list(text) == ["h264_qsv", "h264_nvenc", "libx264"]
+
+
+def test_probe_encoders_returns_ordered_subset() -> None:
+    """探测结果只能是候选的子集，且保持候选顺序。"""
+    available = probe_encoders()
+    assert set(available) <= set(ENCODER_CANDIDATES)
+    order = [ENCODER_CANDIDATES.index(name) for name in available]
+    assert order == sorted(order)
+
+
+def test_build_capture_command_gdi_uses_gdigrab() -> None:
+    """GDI 采集要用 gdigrab 抓桌面。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi")
+    joined = " ".join(command)
+    assert "gdigrab" in joined
+    assert "desktop" in joined
+
+
+def test_build_capture_command_gdi_pins_video_size() -> None:
+    """GDI 采集必须钉死帧尺寸，否则 gdigrab 会按整个虚拟桌面输出，帧长对不上。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi")
+    assert "-video_size" in command
+    assert "1920x1080" in command
+    # -video_size 是 gdigrab 的输入选项，必须排在 -i 之前
+    assert command.index("-video_size") < command.index("-i")
+
+
+def test_build_capture_command_gdi_passes_offsets() -> None:
+    """GDI 采集要能指定裁剪原点，否则第二块显示器就整个丢了。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi", offset_x=1920, offset_y=0)
+    assert command[command.index("-offset_x") + 1] == "1920"
+    assert command[command.index("-offset_y") + 1] == "0"
+    # 采集选项必须排在 -i 之前
+    assert command.index("-offset_x") < command.index("-i")
+    assert command.index("-offset_y") < command.index("-i")
+
+
+def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只看 FFmpeg 构建会漏掉驱动层面的不可用，探测必须真的启动一次编码器。"""
+    listing = (
+        " Encoders:\n"
+        " V....D h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)\n"
+        " V..... h264_qsv             H.264 / AVC / MPEG-4 AVC (codec h264)\n"
+        " V..... h264_mf              Media Foundation H.264 encoder (codec h264)\n"
+    )
+    probed: list[str] = []
+
+    def fake_run(
+        command: list[str],
+        timeout: int = 20,
+        input_bytes: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        if "-encoders" in command:
+            return subprocess.CompletedProcess(command, 0, listing.encode("utf-8"), b"")
+        encoder = command[command.index("-c:v") + 1]
+        probed.append(encoder)
+        code = 1 if encoder == "h264_nvenc" else 0
+        return subprocess.CompletedProcess(command, code, b"", b"")
+
+    # probe_encoders() 第一步是 shutil.which(ffmpeg)：找不到就直接返回空列表。
+    # 托管 runner 的 PATH 上没有 ffmpeg，用例必须自己把这一步挡掉，否则
+    # 断言的是 [] 而不是「剔除运行期失败的候选」。
+    monkeypatch.setattr(
+        "castbridge.sender.encoder.shutil.which", lambda name: f"/fake/bin/{name}"
+    )
+    monkeypatch.setattr("castbridge.sender.encoder._run_ffmpeg", fake_run)
+    assert probe_encoders() == ["h264_qsv", "h264_mf", "libx264"]
+    assert probed == list(ENCODER_CANDIDATES)
+
+
+def test_probe_encoders_returns_empty_without_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """找不到 ffmpeg 时返回空列表。"""
+    monkeypatch.setattr("castbridge.sender.encoder.shutil.which", lambda name: None)
+    assert probe_encoders() == []
+```
+
+`.github/workflows/ci.yml`：
+
+```yaml
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # 托管 runner 镜像**不带 FFmpeg**。装上它，编码器探测那条用例才能真的
+      # 跑一次真实探测，而不是因为 PATH 上没有 ffmpeg 直接早退。
+      # 装不上也不该让整条流水线红掉 —— 用例本身不依赖真实 ffmpeg。
+      - name: 安装 FFmpeg
+        run: choco install ffmpeg --no-progress
+        continue-on-error: true
+      - run: python -m pip install -e ".[dev,windows]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+      - run: python -m pytest -q
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装 FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        continue-on-error: true
+      - run: python -m pip install -e ".[dev]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+      - name: 仅跑协议层单测（无 Windows 依赖）
+        run: python -m pytest -q tests/unit
+```
+
+`.gitattributes`：
+
+```
+# 仓库里的文本一律以 LF 存储与检出。
+#
+# 本机 git 配了 core.autocrlf=true，没有 .gitattributes 时 Windows 重新
+# checkout 会得到 CRLF 工作区，破坏本项目「计划代码块 ↔ 工作区文件逐字节
+# 对拍」的纪律（预演脚本与审查都按 LF 口径比对）。
+* text=auto eol=lf
+```
+
+
+- [ ] **Step 1: 写失败测试**
+
+先按上面的清单补测试（每个编号至少一条），再改实现：
+
+- `tests/unit/test_flv.py`：时间戳保持无符号、负的合成偏移夹到 0、序列结束包首字节是 `0x17`
+- `tests/unit/test_frames.py`：负时间戳不能把 `struct` 炸掉
+- `tests/unit/test_seal.py`：tag 在尾部 16 字节、计数器越界抛 `ValueError`
+- `tests/unit/test_encoder.py`：`probe_encoders` 那条用例不依赖 PATH 上的 ffmpeg
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_flv.py tests/unit/test_frames.py tests/unit/test_seal.py tests/unit/test_encoder.py -q`
+Expected: FAIL（此时实现还没改）
+
+- [ ] **Step 2: 改实现**
+
+按上面每个编号的「改法」改对应文件。**文件内容以本节给出的代码块为准，逐字节照抄**，
+不要自己重新组织代码。
+
+- [ ] **Step 3: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest -q`
+Expected: 全部 PASS（≥ 157 passed；修复前是 150 passed）
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add castbridge/sender/protocol/flv.py castbridge/sender/media/frames.py castbridge/sender/protocol/seal.py tests/unit/test_flv.py tests/unit/test_frames.py tests/unit/test_seal.py tests/unit/test_encoder.py .github/workflows/ci.yml .gitattributes
+git commit -m "fix(sender): 修掉时间戳越界、计数器校验与 CI 缺 FFmpeg"
+```
+
+---
+
+### Task 17: 最终审查修复轮（M2 联调前必须修项）
+
+**来源**：同一份最终全分支审查。这一轮的几条**不阻塞 M1 发布**，但审查结论写着
+「M2 联调前必须做，别带到真电视上」—— 现在改比真机联调时再改便宜得多。
+
+**本轮要修的发现**
+
+| 编号 | 位置 | 问题 | 改法 |
+|---|---|---|---|
+| I-3 | `castbridge/sender/protocol/rtsp.py` | **写路径**没有超时：读路径的 `readuntil` 包了 `wait_for`，写路径的 `drain()` 却裸奔。对端一停读，TCP 发送缓冲填满，`drain()` 会一直挂着 —— 会话既发不出下一帧，也退不出去（`stop()` 关不掉它）。实测 `timeout=1.0` 时写路径阻塞了 20 秒 | 写路径统一走 `_drain()`：`wait_for` 包住 `drain()`，超时强制断开并抛中文的 `TimeoutError`；`close()` 的 `wait_closed()` 也加上界 |
+| I-4 | `castbridge/sender/timing/ntp.py` | 响应的 precision 字段是 `0x00`，等于宣称「只有 1 秒精度」，与实际提供的 32.32 定点亚秒时间戳直接矛盾，也与设计规格 §7 的 ≤300ms 目标冲突 | 改成 `0xE9`（有符号的 -23，约 117 纳秒） |
+| M-1 | `castbridge/sender/capture.py` | 同一个后端连着 `start()` 两次会**漏掉**一个还在采屏的 FFmpeg 进程（外加管道与读取线程）—— 实测第一次 `start()` 的 pid 在第二次 `start()` 后仍然存活 | 三个后端的 `start()` 开头都判「已经在运行」，重复启动直接抛 `RuntimeError` |
+| M-2 | `castbridge/sender/capture.py` | `grab()` 报的退出码是 `None`（`poll()` 早于进程回收），而 `start()` 报的是真退出码 —— 同一故障两条路径给出矛盾诊断，排障会被带偏 | `_describe_exit()` 在 `poll()` 为 `None` 时 `wait()` 一会儿再取码 |
+| M-3 | `castbridge/sender/capture.py` | 三级降级全挂时只抛一句「没有可用的屏幕采集后端」，用户完全无从知道原因（尺寸越界？驱动缺失？权限？） | 把最后一次失败的原因并进最终报错，并 `from last_error` 链上 |
+| M-4 | `castbridge/sender/capture.py` | 进程活着却一帧都没出时，`_wait_startup()` **静默返回** —— 采集「成功」但永远出不来帧，投屏一路黑屏且没有任何报错 | 超时后抛 `RuntimeError`（带上 stderr 尾巴）；默认启动超时从 2 秒放宽到 5 秒，避免冷启动误判 |
+| N-4 | `castbridge/core/cli.py` | `SERVICE_SUFFIX` 与 `discovery.SERVICE_TYPE` 是两份独立字面量，改一处漏一处就会让设备名匹配**静默失配** | 后缀由 `discovery.SERVICE_TYPE` 派生 |
+| N-5 | 4 个 `__init__.py`、`tests/conftest.py` | 模块 docstring 缺失或不是中文，与仓库内其它文件不一致 | 各补一行中文 docstring |
+
+**本轮要动的文件**（内容以本节为准；同样的内容也已回填到各自原任务段）：
+
+
+`castbridge/sender/protocol/rtsp.py`：
+
+```python
+"""AirPlay 使用的 RTSP 会话客户端（TCP 7000）。"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from dataclasses import dataclass, field
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+RTSP_VERSION = "RTSP/1.0"
+
+# RTSP interleaved 的负载长度字段是 16 位，单次发送的上限就是 65535 字节。
+MAX_INTERLEAVED_PAYLOAD = 0xFFFF
+
+
+@dataclass(frozen=True)
+class RtspResponse:
+    """一条 RTSP 响应。"""
+
+    status: int
+    reason: str
+    headers: dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
+
+    @property
+    def ok(self) -> bool:
+        """状态码落在 2xx 区间时为 True。"""
+        return 200 <= self.status < 300
+
+
+@dataclass(frozen=True)
+class RtspRequest:
+    """一条 RTSP 请求。"""
+
+    method: str
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    body: bytes = b""
+
+
+def build_request_line(method: str, url: str, cseq: int) -> bytes:
+    """构造 RTSP 请求行块：请求行 + 强制的 CSeq 头 + 结尾 CRLF。"""
+    return f"{method} {url} {RTSP_VERSION}\r\nCSeq: {cseq}\r\n".encode("utf-8")
+
+
+def parse_response(raw: bytes) -> RtspResponse:
+    """解析 RTSP 响应。"""
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("utf-8", "replace").split("\r\n")
+    if not lines or not lines[0]:
+        raise ValueError("RTSP 响应为空")
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2 or not parts[1].isdigit():
+        raise ValueError(f"RTSP 状态行无法解析：{lines[0]!r}")
+    status = int(parts[1])
+    reason = parts[2] if len(parts) > 2 else ""
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if not line or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        headers[key.strip().lower()] = value.strip()
+    return RtspResponse(status=status, reason=reason, headers=headers, body=body)
+
+
+def content_length(head: bytes) -> int:
+    """从**报文头**里取 Content-Length（请求/响应都适用）；缺失或非法时按 0 处理。"""
+    for line in head.decode("utf-8", "replace").split("\r\n")[1:]:
+        key, sep, value = line.partition(":")
+        if sep and key.strip().lower() == "content-length":
+            try:
+                return max(0, int(value.strip()))
+            except ValueError:
+                return 0
+    return 0
+
+
+class RtspClient:
+    """一条 RTSP/TCP 连接上的会话。"""
+
+    def __init__(self, address: str, port: int = 7000, timeout: float = 5.0) -> None:
+        """记录对端地址、端口与超时；连接在 connect() 里建立。"""
+        self.address = address
+        self.port = port
+        self.timeout = timeout
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._cseq = 0
+
+    def _next_cseq(self) -> int:
+        """返回下一个自增的 CSeq。"""
+        self._cseq += 1
+        return self._cseq
+
+    async def connect(self) -> None:
+        """建立到对端的 TCP 连接。"""
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.address, self.port), timeout=self.timeout
+        )
+
+    async def request(self, req: RtspRequest) -> RtspResponse:
+        """发送一条 RTSP 请求并解析响应。"""
+        if self._writer is None or self._reader is None:
+            raise RuntimeError("尚未连接")
+        headers = dict(req.headers)
+        cseq = int(headers["CSeq"]) if "CSeq" in headers else self._next_cseq()
+        headers["CSeq"] = str(cseq)
+        headers.setdefault("User-Agent", "AirPlay/550.10")
+        headers["Content-Length"] = str(len(req.body))
+
+        payload = build_request_line(req.method, req.url, cseq)
+        for key, value in headers.items():
+            if key.lower() == "cseq":
+                continue  # CSeq 已由请求行块写过一次，不能重复
+            payload += f"{key}: {value}\r\n".encode("utf-8")
+        payload += b"\r\n" + req.body
+
+        self._writer.write(payload)
+        await self._drain()
+
+        head = await asyncio.wait_for(
+            self._reader.readuntil(b"\r\n\r\n"), timeout=self.timeout
+        )
+        # 响应正文长度看**响应**的 Content-Length，而不是请求的
+        length = content_length(head)
+        body = b""
+        if length:
+            body = await asyncio.wait_for(
+                self._reader.readexactly(length), timeout=self.timeout
+            )
+        response = parse_response(head + body)
+        LOGGER.debug("%s -> %s", req.method, response.status)
+        return response
+
+    def _live_url(self) -> str:
+        """返回会话用的 RTSP URL。
+
+        端口必须写出来：省略端口等于用默认的 554，而 AirPlay 的 RTSP 在 7000，
+        真电视会直接拒绝这个请求。
+        """
+        return f"rtsp://{self.address}:{self.port}/live"
+
+    async def announce(self, headers: dict[str, str], body: bytes) -> RtspResponse:
+        """发送 ANNOUNCE 请求。"""
+        return await self.request(
+            RtspRequest("ANNOUNCE", self._live_url(), headers, body)
+        )
+
+    async def setup(self, url: str, headers: dict[str, str]) -> RtspResponse:
+        """发送 SETUP 请求。"""
+        return await self.request(RtspRequest("SETUP", url, headers, b""))
+
+    async def record(self, headers: dict[str, str], body: bytes) -> RtspResponse:
+        """发送 RECORD 请求。"""
+        return await self.request(
+            RtspRequest("RECORD", self._live_url(), headers, body)
+        )
+
+    async def flush(self, headers: dict[str, str]) -> RtspResponse:
+        """发送 FLUSH 请求。"""
+        return await self.request(
+            RtspRequest("FLUSH", self._live_url(), headers, b"")
+        )
+
+    async def send_interleaved(self, channel: int, payload: bytes) -> None:
+        """按 RTSP interleaved 格式发送一帧数据（$ + 通道 + 2 字节长度 + 负载）。"""
+        if self._writer is None:
+            raise RuntimeError("尚未连接")
+        if len(payload) > MAX_INTERLEAVED_PAYLOAD:
+            raise ValueError(
+                f"单帧 {len(payload)} 字节超过 interleaved 上限 "
+                f"{MAX_INTERLEAVED_PAYLOAD} 字节"
+            )
+        frame = b"$" + bytes([channel]) + struct.pack(">H", len(payload)) + payload
+        self._writer.write(frame)
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """把写缓冲刷出去，并给写路径加上超时。
+
+        读路径的 readuntil 早就包了 wait_for，写路径却没有：对端一旦停止读，
+        TCP 发送缓冲填满，drain() 会**一直**挂着 —— 会话既发不出下一帧，也
+        退不出去（stop() 关不掉它）。写路径必须和读路径一样有上界。
+        """
+        if self._writer is None:
+            raise RuntimeError("尚未连接")
+        try:
+            await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+        except TimeoutError as exc:
+            # 写不动了：强制断开，别让关闭阶段卡在「把缓冲刷出去」上。
+            try:
+                self._writer.transport.abort()
+            except Exception:  # noqa: BLE001 - 强制断开失败不影响主流程
+                LOGGER.debug("强制断开 RTSP 连接时出错", exc_info=True)
+            raise TimeoutError(f"写入 RTSP 数据超时（{self.timeout} 秒）") from exc
+
+    async def close(self) -> None:
+        """关闭连接并释放读写端。"""
+        if self._writer is not None:
+            self._writer.close()
+            try:
+                # 关闭也可能卡住：缓冲里的数据送不出去时，等连接真正关闭会
+                # 一直等下去。给它一个上界，close() 必须能返回。
+                await asyncio.wait_for(self._writer.wait_closed(), timeout=self.timeout)
+            except Exception:  # noqa: BLE001 - 关闭失败不影响主流程
+                LOGGER.debug("关闭 RTSP 连接时出错", exc_info=True)
+        self._reader = None
+        self._writer = None
+```
+
+`tests/unit/test_rtsp.py`：
+
+```python
+from __future__ import annotations
+
+import asyncio
+import time
+
+import pytest
+
+from castbridge.sender.protocol.rtsp import (
+    RtspClient,
+    RtspRequest,
+    build_request_line,
+    content_length,
+    parse_response,
+)
+
+
+def test_build_request_line() -> None:
+    """请求行块要以方法、URL、版本开头并以 CRLF 结尾。"""
+    line = build_request_line("ANNOUNCE", "rtsp://1.2.3.4/live", 1)
+    assert line.startswith(b"ANNOUNCE rtsp://1.2.3.4/live RTSP/1.0\r\n")
+    assert line.endswith(b"\r\n")
+
+
+def test_parse_response_reads_status_and_headers() -> None:
+    """状态行、响应头与正文都要能解析出来。"""
+    raw = (
+        b"RTSP/1.0 200 OK\r\n"
+        b"CSeq: 1\r\n"
+        b"Content-Length: 2\r\n"
+        b"\r\n"
+        b"hi"
+    )
+    response = parse_response(raw)
+    assert response.status == 200
+    assert response.reason == "OK"
+    assert response.headers["cseq"] == "1"
+    assert response.body == b"hi"
+    assert response.ok is True
+
+
+def test_parse_response_handles_error_status() -> None:
+    """4xx 状态码要能解析出来，且 ok 为 False。"""
+    raw = b"RTSP/1.0 454 Session Not Found\r\nCSeq: 3\r\n\r\n"
+    response = parse_response(raw)
+    assert response.status == 454
+    assert response.ok is False
+
+
+def test_content_length_reads_response_header() -> None:
+    """Content-Length 从响应头里读；缺失或非法时按 0 处理。"""
+    assert content_length(b"RTSP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n") == 4
+    assert content_length(b"RTSP/1.0 200 OK\r\n\r\n") == 0
+    assert content_length(b"RTSP/1.0 200 OK\r\nContent-Length: x\r\n\r\n") == 0
+
+
+def test_client_sends_request_over_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """客户端要把请求和 interleaved 帧写到连接上，且 CSeq 只出现一次。"""
+    sent: dict[str, bytes] = {}
+
+    class FakeStream:
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+
+        async def readexactly(self, count: int) -> bytes:
+            return b"abcd"
+
+        def write(self, data: bytes) -> None:
+            sent["data"] = sent.get("data", b"") + data
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeStream, FakeStream]:
+        return FakeStream(), FakeStream()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario() -> RtspResponse:
+        client = RtspClient("1.2.3.4")
+        await client.connect()
+        response = await client.request(
+            RtspRequest("ANNOUNCE", "rtsp://1.2.3.4/live", {"CSeq": "1"}, b"")
+        )
+        await client.send_interleaved(0, b"\xaa\xbb")
+        await client.close()
+        return response
+
+    response = asyncio.run(scenario())
+    assert response.status == 200
+    assert b"ANNOUNCE" in sent["data"]
+    assert b"$\x00\x00\x02\xaa\xbb" in sent["data"]
+    assert sent["data"].count(b"CSeq:") == 1
+
+
+def test_client_requests_include_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """请求 URL 必须带上端口：省略端口等于用默认的 554，真电视会拒绝这次会话。"""
+    sent: dict[str, bytes] = {}
+
+    class FakeStream:
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+
+        async def readexactly(self, count: int) -> bytes:
+            return b""
+
+        def write(self, data: bytes) -> None:
+            sent["data"] = sent.get("data", b"") + data
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeStream, FakeStream]:
+        return FakeStream(), FakeStream()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario() -> None:
+        client = RtspClient("1.2.3.4", port=7000)
+        await client.connect()
+        await client.announce({}, b"")
+        await client.record({}, b"")
+        await client.flush({})
+        await client.close()
+
+    asyncio.run(scenario())
+    assert b"ANNOUNCE rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+    assert b"RECORD rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+    assert b"FLUSH rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+
+
+def test_client_reads_response_body_by_response_content_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """响应正文长度必须看响应自己的 Content-Length，而不是请求的。"""
+
+    class FakeReader:
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n"
+
+        async def readexactly(self, count: int) -> bytes:
+            assert count == 4
+            return b"abcd"
+
+    class FakeWriter:
+        def write(self, data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeReader, FakeWriter]:
+        return FakeReader(), FakeWriter()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario() -> RtspResponse:
+        client = RtspClient("1.2.3.4")
+        await client.connect()
+        return await client.request(
+            RtspRequest("ANNOUNCE", "rtsp://1.2.3.4/live", {"CSeq": "1"}, b"")
+        )
+
+    response = asyncio.run(scenario())
+    assert response.body == b"abcd"
+
+
+def test_send_interleaved_times_out_when_the_peer_stops_reading() -> None:
+    """对端停止读时，写路径必须按 timeout 报错，不能永远挂着。
+
+    读路径早就包了 wait_for，写路径没有：对端一停读，TCP 发送缓冲填满，
+    drain() 会一直挂着，会话既发不出下一帧，也退不出去。
+    """
+
+    class _BlockingTransport:
+        """记录 abort() 调用的假传输。"""
+
+        def __init__(self) -> None:
+            """初始化标记。"""
+            self.aborted = False
+
+        def abort(self) -> None:
+            """记下强制断开。"""
+            self.aborted = True
+
+    class _BlockingWriter:
+        """模拟一个写不出去的连接：drain() 永远不返回。"""
+
+        def __init__(self) -> None:
+            """准备传输层与写入记录。"""
+            self.transport = _BlockingTransport()
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            """假装写成功。"""
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            """永远不返回，模拟发送缓冲被填满。"""
+            await asyncio.sleep(3600)
+
+    client = RtspClient("1.2.3.4", port=7000, timeout=0.2)
+    writer = _BlockingWriter()
+    client._writer = writer  # type: ignore[assignment]
+
+    async def scenario() -> None:
+        """往一个写不出去的连接里发一帧。"""
+        await client.send_interleaved(0, b"payload")
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(scenario())
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, f"写路径阻塞了 {elapsed:.2f} 秒，timeout 没生效"
+    assert writer.transport.aborted is True
+```
+
+`castbridge/sender/timing/ntp.py`：
+
+```python
+"""NTP 授时应答。
+
+电视在镜像会话中会主动来问本机时间，用它来安排每一帧的显示时刻。本机时钟就是
+时间基准，所以必须正确应答，否则电视会按自己的时钟排帧，表现为画面延迟被随机放大。
+"""
+
+from __future__ import annotations
+
+import math
+import socket
+import struct
+import threading
+import time
+
+NTP_EPOCH_OFFSET = 2208988800
+NTP_PACKET_SIZE = 48
+
+
+def to_ntp_time(epoch_seconds: float) -> int:
+    """Unix 秒转 64 位 NTP 时间戳（高 32 位秒 + 低 32 位小数秒）。
+
+    小数秒不能省 —— 电视用 NTP 时间安排每一帧的显示时刻，只给整秒会把帧量化到
+    1 秒的粒度，延迟直接失控（UxPlay 的 ntp 实现同样做 32.32 定点）。
+    """
+    seconds = math.floor(epoch_seconds)
+    fraction = int((epoch_seconds - seconds) * (1 << 32))
+    return ((seconds + NTP_EPOCH_OFFSET) << 32) | fraction
+
+
+class NtpResponder:
+    """在 7880-7889 端口上应答 NTP 请求。"""
+
+    def __init__(
+        self, host: str = "0.0.0.0", port: int = 7880, port_count: int = 10
+    ) -> None:
+        """记录监听地址与端口区间；真正的绑定发生在 start() 里。"""
+        self.host = host
+        self.port = port
+        self.port_count = max(1, port_count)
+        self.answered = 0
+        self._sockets: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
+        self._running = False
+
+    def build_response(self, request: bytes, now: float | None = None) -> bytes:
+        """构造一条 NTP 服务器响应。"""
+        if len(request) < NTP_PACKET_SIZE:
+            raise ValueError(f"NTP 请求过短：{len(request)}")
+        timestamp = to_ntp_time(time.time() if now is None else now)
+        # 客户端把自己的发送时刻放在请求的第 40 字节起；按 RFC 5905，
+        # 服务端必须把它原样抄进响应的**源时间戳**（第 24 字节起）。
+        client_transmit = struct.unpack_from(">Q", request, 40)[0]
+        response = bytearray(NTP_PACKET_SIZE)
+        response[0] = 0x24  # LI=0, VN=4, Mode=4(server)
+        response[1] = 0x01  # stratum 1
+        response[2] = 0xEC  # poll
+        # precision：2**-n 秒，n 是有符号的 8 位数。这里声明 -23（约 117 纳秒），
+        # 与实际提供的 32.32 定点亚秒时间戳相符；声明 0x00 等于宣称只有 1 秒
+        # 精度，和「整秒量化会让 <300ms 的目标失效」直接冲突。
+        response[3] = 0xE9  # precision = -23
+        struct.pack_into(">I", response, 4, 0)  # root delay
+        struct.pack_into(">I", response, 8, 0)  # root dispersion
+        struct.pack_into(">I", response, 12, 0xEC000000)  # reference id
+        struct.pack_into(">Q", response, 16, 0)  # reference timestamp
+        struct.pack_into(">Q", response, 24, client_transmit)  # 源时间戳
+        struct.pack_into(">Q", response, 32, timestamp)  # 接收时间戳
+        struct.pack_into(">Q", response, 40, timestamp)  # 发送时间戳
+        self.answered += 1
+        return bytes(response)
+
+    def _serve(self, sock: socket.socket) -> None:
+        """在一个 UDP 套接字上循环应答，直到 stop() 被调用。"""
+        sock.settimeout(0.5)
+        while self._running:
+            try:
+                data, address = sock.recvfrom(512)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                response = self.build_response(data)
+            except ValueError:
+                continue
+            try:
+                sock.sendto(response, address)
+            except OSError:
+                break
+
+    def start(self) -> None:
+        """在端口区间上启动应答线程；一个端口都绑不上时抛 RuntimeError。"""
+        if self._running:
+            return
+        self._running = True
+        for offset in range(self.port_count):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((self.host, self.port + offset))
+            except OSError:
+                sock.close()
+                continue
+            self._sockets.append(sock)
+            thread = threading.Thread(
+                target=self._serve, args=(sock,), daemon=True
+            )
+            thread.start()
+            self._threads.append(thread)
+        if not self._sockets:
+            # 一个都没绑上却报告「启动成功」会让电视永远问不到时间
+            self._running = False
+            raise RuntimeError(f"NTP 端口 {self.port}-{self.port + self.port_count - 1} 都被占用了")
+
+    def stop(self) -> None:
+        """停止应答并释放端口。"""
+        self._running = False
+        for sock in self._sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._sockets.clear()
+        for thread in self._threads:
+            thread.join(timeout=1.0)
+        self._threads.clear()
+```
+
+`tests/unit/test_ntp.py`：
+
+```python
+import socket
+import struct
+
+import pytest
+
+from castbridge.sender.timing.ntp import (
+    NTP_EPOCH_OFFSET,
+    NtpResponder,
+    to_ntp_time,
+)
+
+
+def _request(transmit: int = 0) -> bytes:
+    """构造一条 NTP 客户端请求（48 字节）。"""
+    request = bytearray(b"\x1b" + b"\x00" * 47)
+    request[40:48] = struct.pack(">Q", transmit)
+    return bytes(request)
+
+
+def _free_udp_port() -> int:
+    """挑一个当前空闲的 UDP 端口。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def test_build_response_has_valid_header() -> None:
+    """响应头要是 LI=0 / VN=4 / Mode=4(server)。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request())
+    assert len(response) == 48
+    leap, version, mode = response[0] >> 6, (response[0] >> 3) & 0x07, response[0] & 0x07
+    assert leap == 0
+    assert version == 4
+    assert mode == 4  # server
+    assert response[1] == 1  # stratum 1
+
+
+def test_build_response_echoes_transmit_timestamp() -> None:
+    """客户端的发送时刻要原样抄进响应的源时间戳（第 24 字节起）。"""
+    responder = NtpResponder()
+    transmit = 0x12345678
+    response = responder.build_response(_request(transmit))
+    assert struct.unpack_from(">Q", response, 24)[0] == transmit
+
+
+def test_build_response_fills_server_timestamps() -> None:
+    """接收与发送时间戳都要落上本机时间。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request(), now=1.0)
+    expected = to_ntp_time(1.0)
+    assert struct.unpack_from(">Q", response, 32)[0] == expected
+    assert struct.unpack_from(">Q", response, 40)[0] == expected
+
+
+def test_build_response_rejects_short_request() -> None:
+    """过短的请求必须抛 ValueError。"""
+    responder = NtpResponder()
+    try:
+        responder.build_response(b"\x00" * 10)
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_to_ntp_time_converts_epoch() -> None:
+    """Unix 秒要正确转成 NTP 的 32.32 定点时间戳。"""
+    assert to_ntp_time(0) == NTP_EPOCH_OFFSET << 32
+    assert to_ntp_time(1) == (NTP_EPOCH_OFFSET + 1) << 32
+
+
+def test_to_ntp_time_keeps_fractional_seconds() -> None:
+    """小数秒必须保留 —— 只给整秒会把电视的帧调度量化到 1 秒粒度。"""
+    assert to_ntp_time(0.5) == (NTP_EPOCH_OFFSET << 32) + (1 << 31)
+    assert to_ntp_time(0.25) == (NTP_EPOCH_OFFSET << 32) + (1 << 30)
+
+
+def test_build_response_declares_sub_second_precision() -> None:
+    """精度字段必须声明亚秒精度 —— 声明 1 秒精度与实际给出的亚秒时间戳矛盾。
+
+    precision 是 2**-n 秒，n 是有符号的 8 位数：-23 约合 117 纳秒。
+    """
+    responder = NtpResponder()
+    response = responder.build_response(_request())
+    assert struct.unpack_from("b", response, 3)[0] == -23
+
+
+def test_build_response_carries_fractional_seconds() -> None:
+    """响应里的服务端时间戳要真的带上小数秒。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request(), now=1.5)
+    value = struct.unpack_from(">Q", response, 40)[0]
+    assert value == ((NTP_EPOCH_OFFSET + 1) << 32) + (1 << 31)
+
+
+def test_responder_counts_answers() -> None:
+    """每应答一次计数加一。"""
+    responder = NtpResponder()
+    responder.build_response(_request())
+    assert responder.answered == 1
+
+
+def test_responder_answers_over_udp() -> None:
+    """启动后要在 UDP 上真的回一条 NTP 响应。"""
+    port = _free_udp_port()
+    responder = NtpResponder(host="127.0.0.1", port=port, port_count=1)
+    responder.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(3.0)
+            client.sendto(_request(0x11223344), ("127.0.0.1", port))
+            data, _address = client.recvfrom(512)
+    finally:
+        responder.stop()
+    assert len(data) == 48
+    assert data[0] & 0x07 == 4  # Mode = 4 (server)
+    assert struct.unpack_from(">Q", data, 24)[0] == 0x11223344
+
+
+def test_responder_start_raises_when_ports_are_taken() -> None:
+    """端口全被占用时 start() 必须抛 RuntimeError，不能静默吞掉绑定失败。
+
+    少了这条用例，把 start() 里那段抛错的代码删掉，测试仍然会全绿。
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        port = int(blocker.getsockname()[1])
+        responder = NtpResponder(host="127.0.0.1", port=port, port_count=1)
+        with pytest.raises(RuntimeError):
+            responder.start()
+        # 绑定失败后不能自称在运行，也不能虚报应答计数
+        assert responder._running is False
+        assert responder.answered == 0
+```
+
+`castbridge/sender/capture.py`：
+
+```python
+"""屏幕采集后端：WGC → DXGI → GDI 三级降级。
+
+本机 FFmpeg 没有 ddagrab 与 gfxcapture，所以 DXGI 走 dxcam，WGC 走 windows-capture，
+GDI 走 FFmpeg 的 gdigrab 子进程。
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import tempfile
+import threading
+import time
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import IO
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+BACKEND_NAMES = ("wgc", "dxgi", "gdi")
+
+
+@dataclass(frozen=True)
+class CaptureFrame:
+    """一帧屏幕画面。"""
+
+    width: int
+    height: int
+    timestamp_ms: int
+    pixels: bytes
+
+
+class CaptureBackend(ABC):
+    """采集后端的公共接口。"""
+
+    name: str = ""
+
+    def start(self) -> None:
+        """开始采集。"""
+
+    @abstractmethod
+    def grab(self) -> CaptureFrame | None:
+        """取一帧，没有新帧时返回 None。"""
+
+    def stop(self) -> None:
+        """停止采集并释放资源。"""
+
+
+class WgcBackend(CaptureBackend):
+    """Windows Graphics Capture 后端。
+
+    windows-capture 2.x 的用法：构造 WindowsCapture → 注册 on_frame_arrived /
+    on_closed 回调 → start_free_threaded() 起线程。回调拿到的 Frame 里，
+    像素在 frame.frame_buffer（numpy 的 BGRA 数组）。
+    """
+
+    name = "wgc"
+
+    def __init__(self, monitor_index: int = 0) -> None:
+        """记录要采集的显示器序号。"""
+        self.monitor_index = monitor_index
+        self._capture = None
+        self._control = None
+        self._frame: CaptureFrame | None = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        """启动 WGC 采集线程。"""
+        if self._capture is not None:
+            # 再 start() 一次会漏掉一个还在跑的采集线程与图形资源。
+            raise RuntimeError("WGC 采集已经在运行，请先 stop()")
+        from windows_capture import WindowsCapture
+
+        capture = WindowsCapture(
+            # windows-capture 2.x 的 monitor_index 是**1 基**的（传 0 会抛
+            # "The monitor index must be greater than zero"），
+            # 而本项目的 monitor_index 统一是 0 基，这里做一次转换。
+            cursor_capture=True,
+            monitor_index=self.monitor_index + 1,
+        )
+
+        def on_frame_arrived(frame, capture_control) -> None:
+            # frame.frame_buffer 是映射内存的零拷贝视图，回调返回后就被释放，
+            # 所以必须立刻拷走。
+            buffer = frame.frame_buffer
+            with self._lock:
+                self._frame = CaptureFrame(
+                    width=frame.width,
+                    height=frame.height,
+                    timestamp_ms=int(time.monotonic() * 1000),
+                    pixels=buffer.tobytes(),
+                )
+
+        def on_closed() -> None:
+            return None
+
+        # windows-capture 2.x 的 event() 按**回调函数名**分派：名字必须正好是
+        # on_frame_arrived / on_closed，名字不对它会抛 ValueError。
+        capture.event(on_frame_arrived)
+        capture.event(on_closed)
+        self._capture = capture
+        self._control = capture.start_free_threaded()
+
+    def grab(self) -> CaptureFrame | None:
+        """取最近一帧；没有新帧时返回 None。"""
+        with self._lock:
+            frame = self._frame
+            self._frame = None
+        return frame
+
+    def stop(self) -> None:
+        """停止采集并释放资源。"""
+        if self._control is not None:
+            try:
+                self._control.stop()
+            except Exception:  # noqa: BLE001 - 释放失败不影响主流程
+                LOGGER.debug("停止 WGC 采集时出错", exc_info=True)
+        self._control = None
+        self._capture = None
+        with self._lock:
+            self._frame = None
+
+
+class DxgiBackend(CaptureBackend):
+    """DXGI Desktop Duplication 后端。"""
+
+    name = "dxgi"
+
+    def __init__(self, monitor_index: int = 0) -> None:
+        """记录要采集的显示器序号。"""
+        self.monitor_index = monitor_index
+        self._camera = None
+
+    def start(self) -> None:
+        """启动 DXGI 桌面复制采集。"""
+        if self._camera is not None:
+            # 再 start() 一次会漏掉一个还在抓桌面的 DXGI 相机。
+            raise RuntimeError("DXGI 采集已经在运行，请先 stop()")
+        import dxcam
+
+        # dxcam 0.3 的参数是 device_idx（不是 device_id），而且必须显式要 BGRA：
+        # 默认的 RGB 只有 3 字节/像素，而编码器输入按 BGRA 声明。
+        self._camera = dxcam.create(
+            device_idx=0, output_idx=self.monitor_index, output_color="BGRA"
+        )
+
+    def grab(self) -> CaptureFrame | None:
+        """抓取一帧；桌面没有变化时返回 None。"""
+        if self._camera is None:
+            return None
+        array = self._camera.grab()
+        if array is None:
+            return None
+        return CaptureFrame(
+            width=array.shape[1],
+            height=array.shape[0],
+            timestamp_ms=int(time.monotonic() * 1000),
+            pixels=array.tobytes(),
+        )
+
+    def stop(self) -> None:
+        """释放 dxcam 相机。"""
+        if self._camera is not None:
+            try:
+                self._camera.release()
+            except Exception:  # noqa: BLE001 - 释放失败不影响主流程
+                LOGGER.debug("释放 dxcam 失败", exc_info=True)
+        self._camera = None
+
+
+class GdiBackend(CaptureBackend):
+    """FFmpeg gdigrab 子进程后端。
+
+    gdigrab 抓的是**整个虚拟桌面**，``-video_size`` 只是从 ``-offset_x/-offset_y``
+    指定的原点开始裁一块 ``width x height`` 的区域 —— 它是 1:1 **裁剪**而不是缩放，
+    也不能放大：请求尺寸超过虚拟桌面时 FFmpeg 会直接报错退出。
+
+    帧由后台线程从管道读出来放进有界队列：主线程的 ``grab()`` 不直接读管道，
+    否则 FFmpeg 一卡住，发送会话就再也退不出来。队列满了丢最旧的帧 —— 迟到的画面
+    对实时投屏没有价值，但不能让它把采集端堵死。
+    """
+
+    name = "gdi"
+
+    def __init__(
+        self,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 60,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        queue_size: int = 4,
+        read_timeout: float = 2.0,
+        startup_timeout: float = 5.0,
+    ) -> None:
+        """记录采集分辨率、帧率、裁剪原点与队列参数。"""
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.offset_x = offset_x
+        self.offset_y = offset_y
+        self.queue_size = queue_size
+        self.read_timeout = read_timeout
+        self.startup_timeout = startup_timeout
+        self._process: subprocess.Popen[bytes] | None = None
+        self._frames: queue.Queue[bytes] = queue.Queue(maxsize=max(1, queue_size))
+        self._reader: threading.Thread | None = None
+        self._stderr: IO[bytes] | None = None
+        self._error: str | None = None
+
+    @property
+    def pending_frames(self) -> int:
+        """当前排队等待发送的帧数。"""
+        return self._frames.qsize()
+
+    def start(self) -> None:
+        """拉起 FFmpeg gdigrab 子进程采集桌面，并在后台线程读取帧。"""
+        if self._process is not None:
+            # 再 start() 一次会漏掉一个还在采屏的 FFmpeg 进程（外加它的管道
+            # 与读取线程）。任何重试逻辑都得先 stop()。
+            raise RuntimeError("GDI 采集已经在运行，请先 stop()")
+        from castbridge.sender.encoder import EncodeParams, build_capture_command
+
+        params = EncodeParams(
+            width=self.width, height=self.height, fps=self.fps, bitrate_kbps=0,
+            encoder="libx264",
+        )
+        # stderr 必须留下来：FFmpeg 启动失败时（比如请求尺寸超过虚拟桌面），
+        # 唯一的线索就在这里，丢进 DEVNULL 就只剩"没帧"这种没法定位的现象。
+        self._stderr = tempfile.TemporaryFile()
+        self._frames = queue.Queue(maxsize=max(1, self.queue_size))
+        self._error = None
+        self._process = subprocess.Popen(
+            build_capture_command(
+                params,
+                "gdi",
+                offset_x=self.offset_x,
+                offset_y=self.offset_y,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=self._stderr,
+        )
+        self._reader = threading.Thread(
+            target=self._read_loop, name="castbridge-gdi-reader", daemon=True
+        )
+        self._reader.start()
+        self._wait_startup()
+
+    def grab(self) -> CaptureFrame | None:
+        """取一帧；采集进程已经死掉时抛 RuntimeError。"""
+        if self._process is None:
+            return None
+        self._raise_if_failed()
+        try:
+            data = self._frames.get(timeout=self.read_timeout)
+        except queue.Empty:
+            self._raise_if_failed()
+            return None
+        return CaptureFrame(
+            width=self.width,
+            height=self.height,
+            timestamp_ms=int(time.monotonic() * 1000),
+            pixels=data,
+        )
+
+    def stop(self) -> None:
+        """停止采集：结束子进程、回收读取线程并释放 stderr 临时文件。"""
+        process, self._process = self._process, None
+        reader, self._reader = self._reader, None
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                LOGGER.warning("gdigrab 子进程没有按时退出")
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=2)
+        stderr, self._stderr = self._stderr, None
+        if stderr is not None:
+            try:
+                stderr.close()
+            except OSError:
+                pass
+
+    def _read_loop(self) -> None:
+        """后台线程：不停地从管道读固定长度的帧，放进有界队列。"""
+        process = self._process
+        if process is None or process.stdout is None:
+            return
+        size = self.width * self.height * 4
+        try:
+            while True:
+                data = process.stdout.read(size)
+                if not data or len(data) < size:
+                    break
+                self._push(data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self._error is None:
+                self._error = self._describe_exit(process)
+
+    def _push(self, data: bytes) -> None:
+        """把一帧放进队列；队列满了就丢最旧的一帧。"""
+        try:
+            self._frames.put_nowait(data)
+        except queue.Full:
+            try:
+                self._frames.get_nowait()
+                self._frames.put_nowait(data)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _wait_startup(self) -> None:
+        """等第一帧到货或子进程死掉，确认这次采集真的起来了。
+
+        FFmpeg 启动失败是**立刻**退出的（例如请求尺寸超过虚拟桌面），必须在这里
+        就把错误抛出去，采集后端的降级链才兜得住这种失败。
+
+        进程活着却一帧都没出，同样算失败：静默返回会让上层以为采集正常，
+        接着投出去一路黑屏，而且没有任何报错可查。
+        """
+        process = self._process
+        if process is None:
+            return
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(self._describe_exit(process))
+            if not self._frames.empty():
+                return
+            time.sleep(0.02)
+        raise RuntimeError(
+            f"gdigrab 采集在 {self.startup_timeout} 秒内没有产出任何帧：{self._stderr_tail()}"
+        )
+
+    def _raise_if_failed(self) -> None:
+        """采集子进程已经死掉时抛出 RuntimeError，带上退出码与 stderr 尾巴。"""
+        process = self._process
+        if process is None:
+            return
+        if process.poll() is None and self._error is None:
+            return
+        raise RuntimeError(self._error or self._describe_exit(process))
+
+    def _describe_exit(self, process: subprocess.Popen[bytes]) -> str:
+        """描述采集子进程的退出情况：退出码 + stderr 尾巴。"""
+        code = process.poll()
+        if code is None:
+            # 进程还没被回收时 poll() 拿不到退出码。同一次故障在 start() 与
+            # grab() 两条路径上给出两个不同的退出码会把排障带偏，这里等它真的
+            # 退出（最多 2 秒）再取。
+            try:
+                code = process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                return f"gdigrab 采集进程仍在运行但已停止出帧：{self._stderr_tail()}"
+        return f"gdigrab 采集进程已退出（退出码 {code}）：{self._stderr_tail()}"
+
+    def _stderr_tail(self, limit: int = 500) -> str:
+        """取 FFmpeg 的 stderr 尾部，用来定位启动失败的原因。"""
+        stderr = self._stderr
+        if stderr is None:
+            return ""
+        try:
+            stderr.seek(0, os.SEEK_END)
+            size = stderr.tell()
+            stderr.seek(max(0, size - limit))
+            data = stderr.read()
+        except (OSError, ValueError):
+            return ""
+        return data.decode("utf-8", "replace").strip()
+
+
+def select_backend(
+    preferred: str | None = None,
+    *,
+    monitor_index: int = 0,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> CaptureBackend:
+    """选择采集后端。preferred 为 None 时按 WGC → DXGI → GDI 降级。
+
+    ``monitor_index`` 给 WGC/DXGI 用；``offset_x`` / ``offset_y`` 给 GDI 用，
+    用来指定在虚拟桌面里裁剪哪一块。
+    """
+    if preferred is not None and preferred not in BACKEND_NAMES:
+        raise ValueError(f"未知采集后端 {preferred!r}，可选：{BACKEND_NAMES}")
+    order = (preferred,) if preferred is not None else BACKEND_NAMES
+    last_error: Exception | None = None
+    for name in order:
+        backend: CaptureBackend
+        if name == "gdi":
+            backend = GdiBackend(offset_x=offset_x, offset_y=offset_y)
+        else:
+            backend = {"wgc": WgcBackend, "dxgi": DxgiBackend}[name](
+                monitor_index=monitor_index
+            )
+        try:
+            backend.start()
+        except Exception as exc:  # noqa: BLE001 - 换下一个后端
+            last_error = exc
+            LOGGER.warning("采集后端 %s 不可用，尝试下一个", name, exc_info=True)
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001 - 清理失败不影响换下一个
+                LOGGER.debug("清理失败的采集后端时出错", exc_info=True)
+            continue
+        LOGGER.info("使用采集后端 %s", name)
+        return backend
+    # 三个后端都失败时，最终的报错要带上最后一次失败的原因（FFmpeg 的退出码
+    # 与 stderr 就在里面），否则用户只看到一句「没有可用的屏幕采集后端」，
+    # 无从知道是尺寸越界、驱动缺失还是权限问题。
+    detail = f"：{last_error}" if last_error is not None else ""
+    raise RuntimeError(f"没有可用的屏幕采集后端{detail}") from last_error
+```
+
+`tests/unit/test_capture.py`：
+
+```python
+import inspect
+import threading
+import time
+
+import pytest
+
+from castbridge.sender.capture import (
+    BACKEND_NAMES,
+    DxgiBackend,
+    GdiBackend,
+    WgcBackend,
+    select_backend,
+)
+
+
+class _FakePipe:
+    """模拟一个可读的字节管道。
+
+    ``read(size)`` 与真实管道一致：数据不够就**一直等**，直到凑满 ``size`` 字节
+    或管道关闭（EOF）。真实管道不会「读不到就返回短读」—— 用短读的假管道会把
+    「无超时阻塞读」这个缺陷完全藏起来。
+    """
+
+    def __init__(self, chunks: list[bytes] | None = None, eof: bool = False) -> None:
+        """记下要依次吐出的数据。"""
+        self._chunks = list(chunks or [])
+        self._buffer = bytearray()
+        self._closed = threading.Event()
+        self._eof = eof
+        self.chunks_served = 0
+
+    def read(self, size: int) -> bytes:
+        """凑满 size 字节才返回；管道关闭且数据用完则返回 EOF。"""
+        while len(self._buffer) < size:
+            if self._chunks:
+                self._buffer += self._chunks.pop(0)
+                self.chunks_served += 1
+                continue
+            if self._eof:
+                return b""
+            # 没有数据了：阻塞等待，直到管道关闭。
+            # 等满 10 秒还没关闭就当 EOF —— 让「无超时阻塞读」的回归表现为
+            # 「测试失败」，而不是「CI 永久挂起」。
+            self._closed.wait(timeout=10)
+            return b""
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
+
+    def close(self) -> None:
+        """关闭管道，唤醒阻塞中的读取。"""
+        self._closed.set()
+
+
+class _FakePopen:
+    """模拟一个 FFmpeg 子进程。"""
+
+    def __init__(
+        self,
+        command: list[str],
+        stdout: object = None,
+        stderr: object = None,
+        returncode: int | None = None,
+    ) -> None:
+        """记下命令、管道与退出码。"""
+        self.command = command
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+    def poll(self) -> int | None:
+        """返回退出码；None 表示还活着。"""
+        return self.returncode
+
+    def kill(self) -> None:
+        """杀掉进程。"""
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        """等待进程结束。"""
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+def test_backend_names_are_fixed() -> None:
+    """后端名称与降级顺序是固定的。"""
+    assert BACKEND_NAMES == ("wgc", "dxgi", "gdi")
+
+
+def test_backend_instances_expose_interface() -> None:
+    """三个后端都要实现统一接口。"""
+    for factory in (WgcBackend, DxgiBackend, GdiBackend):
+        backend = factory()
+        assert backend.name in BACKEND_NAMES
+        assert hasattr(backend, "start")
+        assert hasattr(backend, "grab")
+        assert hasattr(backend, "stop")
+
+
+def test_select_backend_rejects_unknown_name() -> None:
+    """未知后端名必须抛 ValueError。"""
+    try:
+        select_backend("nope")
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_wgc_backend_matches_installed_windows_capture() -> None:
+    """WGC 后端用到的 windows-capture API 必须与已装版本对得上。"""
+    module = pytest.importorskip("windows_capture")
+    params = inspect.signature(module.WindowsCapture.__init__).parameters
+    assert "cursor_capture" in params, "windows-capture 2.x 用 cursor_capture"
+    assert "monitor_index" in params
+    for method in ("event", "start_free_threaded"):
+        assert hasattr(module.WindowsCapture, method), method
+    assert hasattr(module.CaptureControl, "stop"), "stop 在 CaptureControl 上"
+    assert not hasattr(module.Frame, "to_array"), "Frame 用 frame_buffer"
+    # 2.x 的 event() 按**回调函数名**分派，名字必须是这两个
+    dispatch = inspect.getsource(module.WindowsCapture.event)
+    assert "on_frame_arrived" in dispatch
+    assert "on_closed" in dispatch
+
+
+def test_wgc_backend_passes_one_based_monitor_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WGC 的 monitor_index 是 1 基的，后端要把 0 基序号 +1 再传进去。"""
+    module = pytest.importorskip("windows_capture")
+    captured: dict[str, object] = {}
+
+    class FakeCapture:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+            captured["handlers"] = []
+
+        def event(self, handler) -> None:
+            captured["handlers"].append(handler.__name__)
+
+        def start_free_threaded(self) -> None:
+            return None
+
+    monkeypatch.setattr(module, "WindowsCapture", FakeCapture)
+    backend = WgcBackend(monitor_index=0)
+    backend.start()
+    assert captured["monitor_index"] == 1
+    assert captured["cursor_capture"] is True
+    # 回调名必须正好是这两个，否则 event() 会抛 ValueError
+    assert captured["handlers"] == ["on_frame_arrived", "on_closed"]
+
+
+def test_dxgi_backend_matches_installed_dxcam() -> None:
+    """DXGI 后端用到的 dxcam API 必须与已装版本对得上。"""
+    module = pytest.importorskip("dxcam")
+    params = inspect.signature(module.create).parameters
+    assert "device_idx" in params, "dxcam 0.3 用 device_idx"
+    assert "output_color" in params
+    from dxcam.types import ColorMode
+
+    assert "BGRA" in ColorMode.__args__
+
+
+def test_gdi_backend_reports_dead_capture_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FFmpeg 立刻退出时后端必须报错，不能静默地永远出不了帧。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=64, height=64, fps=1, startup_timeout=1.0)
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_select_backend_gives_up_when_gdi_capture_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GDI 采集启动失败时不能假装可用 —— 降级链要兜住它。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    with pytest.raises(RuntimeError):
+        select_backend("gdi")
+
+
+def test_gdi_backend_grab_returns_none_without_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """管道里没有新帧时 grab() 要返回 None，不能一直阻塞。
+
+    采集先产出一帧让 start() 通过启动检查，把这一帧取走之后再 grab()，
+    就必须按 read_timeout 返回 None。
+    """
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=1, read_timeout=0.2, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        assert backend.grab() is not None
+        started = time.monotonic()
+        empty = backend.grab()
+        elapsed = time.monotonic() - started
+        assert empty is None
+        # 光断言「返回 None」不够：把 grab() 改回无超时的阻塞管道读，一样会返回
+        # None，只是晚了 10 秒。所以必须同时断言耗时上界。
+        assert elapsed < 0.2 + 0.5, f"grab() 阻塞了 {elapsed:.2f} 秒，没有按 read_timeout 返回"
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_reads_frames_from_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后台线程读到的帧要能从 grab() 拿到。"""
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=60, read_timeout=1.0, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        captured = backend.grab()
+        assert captured is not None
+        assert captured.pixels == frame
+        assert (captured.width, captured.height) == (8, 8)
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_passes_offsets_to_the_capture_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GdiBackend 必须把裁剪偏移传进 FFmpeg 命令行，否则第二块显示器就丢了。"""
+    captured: dict[str, object] = {}
+
+    def fake_build(params, backend, ffmpeg="ffmpeg", offset_x=0, offset_y=0):
+        """记录传给命令构建器的偏移。"""
+        captured["backend"] = backend
+        captured["offset_x"] = offset_x
+        captured["offset_y"] = offset_y
+        return ["ffmpeg", "-f", "gdigrab", "-i", "desktop"]
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command,
+            stdout=_FakePipe([bytes(64 * 64 * 4)]),
+            stderr=stderr,
+            returncode=None,
+        )
+
+    monkeypatch.setattr("castbridge.sender.encoder.build_capture_command", fake_build)
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=64, height=64, fps=1, offset_x=1920, offset_y=8, startup_timeout=0.5
+    )
+    backend.start()
+    try:
+        assert captured["backend"] == "gdi"
+        assert captured["offset_x"] == 1920
+        assert captured["offset_y"] == 8
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_start_refuses_to_run_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一个后端不能 start() 两次 —— 第二次会漏掉一个持续采屏的 FFmpeg 进程。"""
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=8, height=8, fps=1, startup_timeout=1.0)
+    backend.start()
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_start_fails_when_no_frame_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """进程活着却一帧都没出时 start() 必须报错 —— 静默成功会一路黑屏。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=8, height=8, fps=1, startup_timeout=0.2)
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            backend.start()
+        assert "没有产出任何帧" in str(excinfo.value)
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_reports_the_real_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """采集进程刚死时，报错里要给出真的退出码，不能是 None。"""
+
+    class _LateExitPopen(_FakePopen):
+        """退出码要等 wait() 才给得出的假进程。"""
+
+        def poll(self) -> int | None:
+            """退出前一直报「还活着」。"""
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            """等一会儿才真的退出。"""
+            self.returncode = 7
+            return self.returncode
+
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _LateExitPopen(
+            command,
+            stdout=_FakePipe([frame], eof=True),
+            stderr=stderr,
+            returncode=None,
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=1, read_timeout=0.5, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        # 先把启动检查用的那一帧取走
+        assert backend.grab() is not None
+        with pytest.raises(RuntimeError) as excinfo:
+            backend.grab()
+        assert "退出码 7" in str(excinfo.value)
+    finally:
+        backend.stop()
+
+
+def test_select_backend_reports_why_every_backend_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """三级降级全挂时，最终的报错要带上最后一次失败的原因。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    with pytest.raises(RuntimeError) as excinfo:
+        select_backend("gdi")
+    message = str(excinfo.value)
+    assert "没有可用的屏幕采集后端" in message
+    # 失败原因（FFmpeg 的退出码与 stderr 尾巴）必须能被用户看到
+    assert "退出码 1" in message
+
+
+def test_select_backend_passes_offsets_to_gdi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """select_backend 必须把偏移透传给 GdiBackend，否则整条链断了。"""
+    captured: dict[str, object] = {}
+
+    def fake_build(params, backend, ffmpeg="ffmpeg", offset_x=0, offset_y=0):
+        """记录传给命令构建器的偏移。"""
+        captured["offset_x"] = offset_x
+        captured["offset_y"] = offset_y
+        return ["ffmpeg", "-f", "gdigrab", "-i", "desktop"]
+
+    def fake_popen(command, stdout=None, stderr=None):
+        # select_backend 建的 GdiBackend 默认是 1920x1080，帧长要跟着对上
+        return _FakePopen(
+            command,
+            stdout=_FakePipe([bytes(1920 * 1080 * 4)]),
+            stderr=stderr,
+            returncode=None,
+        )
+
+    monkeypatch.setattr("castbridge.sender.encoder.build_capture_command", fake_build)
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = select_backend("gdi", offset_x=1920, offset_y=8)
+    try:
+        assert captured["offset_x"] == 1920
+        assert captured["offset_y"] == 8
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_drops_oldest_frames_when_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """队列满了要丢**最旧**的帧 —— 留下来的必须是最新的那几帧。
+
+    只断言「队列里有 2 帧」是挡不住回归的：把丢弃策略改成丢最新，同样是 2 帧。
+    所以这里必须断言**留下来的帧的内容**。
+    """
+    size = 8 * 8 * 4
+    frames = [bytes([index + 1]) * size for index in range(5)]
+    pipe = _FakePipe(frames)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=pipe, stderr=stderr, returncode=None)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=60, queue_size=2, read_timeout=0.5, startup_timeout=0.5
+    )
+    backend.start()
+    try:
+        deadline = time.monotonic() + 3.0
+        while pipe.chunks_served < len(frames) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # 最后一帧的 push 落在读取线程里，等它落地
+        time.sleep(0.1)
+        first = backend.grab()
+        second = backend.grab()
+        assert first is not None and second is not None
+        # 丢最旧 → 留下 frames[3] 与 frames[4]；丢最新则会留下 frames[0] 与 frames[1]
+        assert first.pixels == frames[3]
+        assert second.pixels == frames[4]
+    finally:
+        backend.stop()
+```
+
+`castbridge/core/cli.py`：
+
+```python
+"""命令行入口。
+
+castbridge scan      列出局域网内的 AirPlay 接收端
+castbridge doctor    自查 FFmpeg / 编码器 / 采集后端
+castbridge send      向指定接收端投屏
+"""
+
+from __future__ import annotations
+
+import argparse
+import platform
+import shutil
+import sys
+
+from castbridge.core.discovery import SERVICE_TYPE, AirPlayReceiver, discover
+from castbridge.core.logging import get_logger, setup_logging
+from castbridge.sender.encoder import probe_encoders
+
+LOGGER = get_logger(__name__)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造命令行解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="castbridge", description="AirPlay 镜像投屏：PC 投到电视，苹果设备投到本机"
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan = subparsers.add_parser("scan", help="列出局域网内的 AirPlay 接收端")
+    scan.add_argument("--timeout", type=float, default=3.0, help="扫描秒数")
+
+    subparsers.add_parser("doctor", help="自查运行环境")
+
+    send = subparsers.add_parser("send", help="向接收端投屏")
+    send.add_argument("--device", required=True, help="接收端名称")
+    send.add_argument("--timeout", type=float, default=3.0, help="扫描秒数")
+
+    return parser
+
+
+def _cmd_scan(timeout: float) -> int:
+    """列出局域网内的 AirPlay 接收端。"""
+    receivers = discover(timeout=timeout)
+    if not receivers:
+        print("未发现 AirPlay 接收端。检查是否在同一局域网、是否开启了访客网络隔离。")
+        return 0
+    print(f"发现 {len(receivers)} 台接收端：")
+    for item in receivers:
+        mirror = "支持镜像" if item.supports_mirroring else "不支持镜像"
+        fairplay = "需 FairPlay" if item.needs_fairplay else "免 FairPlay"
+        print(
+            f"  - {item.name}  {item.address}:{item.port}  "
+            f"[{mirror}][{fairplay}]  model={item.model or '未知'}"
+        )
+    return 0
+
+
+def _cmd_doctor() -> int:
+    """自查运行环境：FFmpeg、编码器、采集后端、Python 版本。"""
+    print(f"Python: {platform.python_version()} ({sys.executable})")
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        print(f"FFmpeg: {ffmpeg}")
+    else:
+        print("FFmpeg: 未找到 —— 请安装并加入 PATH")
+    encoders = probe_encoders()
+    if encoders:
+        print(f"可用编码器: {', '.join(encoders)}")
+    else:
+        print("可用编码器: 无 —— 投屏将不可用")
+    try:
+        from castbridge.sender.capture import select_backend
+
+        backend = select_backend()
+        print(f"采集后端: {backend.name}")
+        backend.stop()
+    except Exception as exc:  # noqa: BLE001 - doctor 只报告不失败
+        print(f"采集后端: 不可用（{exc}）")
+    return 0
+
+
+# mDNS 实例名的服务后缀。实例名本身**允许含点号**（RFC 6763 §4.1），
+# 所以要按这个已知后缀剥离，不能按第一个点切。后缀由 discovery 的
+# SERVICE_TYPE 派生 —— 两处各写一份字面量，改一处漏一处就会让设备名匹配
+# 静默失配。
+SERVICE_SUFFIX = "." + SERVICE_TYPE
+
+
+def _matches_device(item: AirPlayReceiver, device: str) -> bool:
+    """按裸名或完整 mDNS 实例名匹配设备。
+
+    AirPlayReceiver.name 存的是完整实例名（例如「客厅电视._airplay._tcp.local.」），
+    而用户只会敲裸名，两种都要认。
+
+    实例名里可以带点号（RFC 6763 §4.1 允许，现实设备名如「Apple TV.2」
+    「Living.Room TV」都属此类），所以裸名要按已知的服务后缀剥离，
+    按第一个点切会把「Apple TV.2」截成「Apple TV」，导致 scan 能列出、
+    send 却说找不到。
+    """
+    wanted = device.strip().lower()
+    name = item.name.lower()
+    label = name[: -len(SERVICE_SUFFIX)] if name.endswith(SERVICE_SUFFIX) else name
+    return wanted in (name, label)
+
+
+def _cmd_send(device: str, timeout: float) -> int:
+    """向指定接收端投屏；无法真正推屏时返回非零并说清原因。"""
+    receivers = discover(timeout=timeout)
+    matches = [item for item in receivers if _matches_device(item, device)]
+    if not matches:
+        print(f"未找到名为 {device!r} 的接收端。可用设备：")
+        for item in receivers:
+            print(f"  - {item.name}")
+        return 2
+    receiver = matches[0]
+    if not receiver.supports_mirroring:
+        print(
+            f"{receiver.name} 不支持视频镜像"
+            f"（features={receiver.features:#x}），无法投屏。"
+        )
+        return 3
+    if receiver.needs_fairplay:
+        print(f"{receiver.name} 需要 Apple FairPlay 握手，本版本尚未实现。")
+        return 3
+    print(
+        f"已找到 {receiver.name}（{receiver.address}）。"
+        "但本阶段尚未实现 HAP 配对握手，无法生成接收端认可的加密流；"
+        "配对将在 M2 接入。"
+    )
+    return 3
+
+
+def main(argv: list[str] | None = None) -> int:
+    """命令行主入口，返回进程退出码。"""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    setup_logging("INFO")
+
+    if args.command == "scan":
+        return _cmd_scan(args.timeout)
+    if args.command == "doctor":
+        return _cmd_doctor()
+    if args.command == "send":
+        return _cmd_send(args.device, args.timeout)
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+```
+
+`tests/unit/test_cli.py`：
+
+```python
+from __future__ import annotations
+
+import pytest
+
+from castbridge.core.cli import SERVICE_SUFFIX, build_parser, main
+from castbridge.core.discovery import SERVICE_TYPE, parse_txt_record
+
+
+def test_parser_has_expected_subcommands() -> None:
+    """三个子命令都要在解析器里。"""
+    parser = build_parser()
+    actions = [
+        action
+        for action in parser._actions
+        if action.__class__.__name__ == "_SubParsersAction"
+    ]
+    names = set(actions[0].choices.keys())
+    assert {"scan", "doctor", "send"} <= names
+
+
+def test_scan_without_devices_returns_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """没发现设备时要打印提示并返回 0。"""
+    monkeypatch.setattr("castbridge.core.cli.discover", lambda timeout=3.0: [])
+    assert main(["scan"]) == 0
+    assert "未发现" in capsys.readouterr().out
+
+
+def test_send_without_matching_device_returns_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """找不到匹配的设备要返回 2。"""
+    monkeypatch.setattr("castbridge.core.cli.discover", lambda timeout=3.0: [])
+    assert main(["send", "--device", "不存在"]) == 2
+
+
+def test_send_to_device_without_mirroring_returns_three(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """设备不支持镜像要返回 3 并说明 features。"""
+    receiver = parse_txt_record("旧电视", "1.2.3.4", 7000, {"features": "0"})
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "旧电视"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
+def test_send_reports_missing_pairing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """设备可用但没实现配对时要返回 3 并说明原因。"""
+    receiver = parse_txt_record("客厅电视", "1.2.3.4", 7000, {"features": "1"})
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "客厅电视"]) == 3
+    assert "配对" in capsys.readouterr().out
+
+
+def test_send_matches_bare_device_name(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """mDNS 实例名是全名，但用户只会敲裸名 —— 两种都要能匹配上。"""
+    receiver = parse_txt_record(
+        "客厅电视._airplay._tcp.local.", "1.2.3.4", 7000, {"features": "0"}
+    )
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "客厅电视"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
+def test_send_matches_device_name_containing_dots(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """mDNS 实例名允许含点号 —— 照着 scan 输出敲裸名要能选到设备。"""
+    receiver = parse_txt_record(
+        "Apple TV.2._airplay._tcp.local.", "1.2.3.4", 7000, {"features": "0"}
+    )
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "Apple TV.2"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
+def test_service_suffix_is_derived_from_the_discovery_module() -> None:
+    """服务后缀必须由 discovery 的 SERVICE_TYPE 派生，不能两处各写一份。
+
+    两份字面量改一处漏一处，设备名匹配就会静默失配。
+    """
+    assert SERVICE_SUFFIX == "." + SERVICE_TYPE
+
+
+def test_doctor_runs_and_returns_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """doctor 要能跑完并返回 0；测试里不真的拉起采集后端。"""
+
+    class FakeBackend:
+        """假的采集后端，只提供 doctor 用到的 name 与 stop。"""
+
+        name = "wgc"
+
+        def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "castbridge.sender.capture.select_backend", lambda: FakeBackend()
+    )
+    assert main(["doctor"]) == 0
+    assert "ffmpeg" in capsys.readouterr().out.lower()
+```
+
+`castbridge/core/discovery.py`：
+
+```python
+"""通过 mDNS 发现局域网内的 AirPlay 接收端。"""
+
+from __future__ import annotations
+
+import socket
+import time
+from dataclasses import dataclass
+from typing import Mapping
+
+from castbridge.core.logging import get_logger
+
+LOGGER = get_logger(__name__)
+
+SERVICE_TYPE = "_airplay._tcp.local."
+
+FEATURE_VIDEO_MIRROR = 0x00000001
+FEATURE_NEEDS_FAIRPLAY = 0x00004000
+
+
+@dataclass(frozen=True)
+class AirPlayReceiver:
+    """一台 AirPlay 接收端（Apple TV / 第三方 AirPlay 2 电视）。"""
+
+    name: str
+    address: str
+    port: int
+    device_id: str = ""
+    model: str = ""
+    features: int = 0
+    src_vers: str = ""
+    vv: str = ""
+    pk: str = ""
+
+    @property
+    def supports_mirroring(self) -> bool:
+        """是否支持视频镜像（features 的 bit 0）。"""
+        return bool(self.features & FEATURE_VIDEO_MIRROR)
+
+    @property
+    def needs_fairplay(self) -> bool:
+        """是否需要 Apple FairPlay 握手（features 的 bit 14）。"""
+        return bool(self.features & FEATURE_NEEDS_FAIRPLAY)
+
+
+def _parse_features(raw: str) -> int:
+    """解析 features 位掩码。
+
+    真实设备发的是 ``0x`` 前缀的十六进制（``0x5A7FFFF7``）或十进制，两种都能
+    正确解析。注意**裸十六进制按十进制解读**：``int(raw, 0)`` 只在没有前缀时
+    才当十进制，所以 ``"4001"`` 解析成 4001 而不是 0x4001 —— 不要依赖裸
+    十六进制这种写法。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return 0
+    try:
+        return int(raw, 0)
+    except ValueError:
+        pass
+    try:
+        return int(raw, 16)
+    except ValueError:
+        LOGGER.warning("无法解析 features=%r，按 0 处理", raw)
+        return 0
+
+
+def parse_txt_record(
+    name: str, address: str, port: int, txt: Mapping[str, str]
+) -> AirPlayReceiver:
+    """把 mDNS 的 TXT 记录解析成 AirPlayReceiver。"""
+    txt = {str(k): str(v) for k, v in (txt or {}).items()}
+    return AirPlayReceiver(
+        name=name,
+        address=address,
+        port=port,
+        device_id=txt.get("deviceid", ""),
+        model=txt.get("model", ""),
+        features=_parse_features(txt.get("features", "")),
+        src_vers=txt.get("srcvers", ""),
+        vv=txt.get("vv", ""),
+        pk=txt.get("pk", ""),
+    )
+
+
+def _decode(value: bytes | None) -> str:
+    """把 TXT 属性的字节值解码成文本；没有值的布尔属性返回空串。"""
+    if value is None:
+        return ""
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("utf-8", "replace")
+
+
+def discover(timeout: float = 3.0) -> list[AirPlayReceiver]:
+    """浏览 _airplay._tcp.local.，返回超时前发现的接收端列表。"""
+    from zeroconf import ServiceBrowser, Zeroconf
+
+    found: dict[str, AirPlayReceiver] = {}
+
+    class _Listener:
+        """zeroconf 的 ServiceListener 实现。"""
+
+        def add_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """收到新服务时读取并解析它的 TXT 记录。"""
+            try:
+                info = zc.get_service_info(type_, name, timeout=int(timeout * 1000))
+                if info is None:
+                    return
+                addresses = (
+                    info.parsed_addresses()
+                    if hasattr(info, "parsed_addresses")
+                    else []
+                )
+                if not addresses:
+                    raw = info.addresses or []
+                    addresses = [socket.inet_ntoa(addr) for addr in raw]
+                if not addresses:
+                    return
+                txt = {
+                    _decode(key): _decode(value)
+                    for key, value in (info.properties or {}).items()
+                }
+                receiver = parse_txt_record(
+                    name, addresses[0], info.port or 7000, txt
+                )
+            except Exception:  # noqa: BLE001 - 单个服务失败不应中断扫描
+                LOGGER.exception("读取服务信息失败: %s", name)
+                return
+            found[name] = receiver
+
+        def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """服务信息更新时重新解析。"""
+            self.add_service(zc, type_, name)
+
+        def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """服务下线时从结果里移除。"""
+            found.pop(name, None)
+
+    zeroconf = Zeroconf()
+    try:
+        browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listener=_Listener())
+        time.sleep(timeout)
+        browser.cancel()
+    finally:
+        zeroconf.close()
+
+    return sorted(found.values(), key=lambda item: item.name)
+```
+
+`castbridge/core/__init__.py`：
+
+```python
+"""核心层：配置、日志、mDNS 发现与命令行入口。"""
+```
+
+`castbridge/sender/__init__.py`：
+
+```python
+"""发送端：采集、编码、协议链路与镜像会话。"""
+```
+
+`castbridge/sender/protocol/__init__.py`：
+
+```python
+"""协议层：FLV、H.264、HAP、RTSP 与密封。"""
+```
+
+`castbridge/sender/timing/__init__.py`：
+
+```python
+"""时间同步层：NTP 授时应答。"""
+```
+
+`tests/conftest.py`：
+
+```python
+"""CastBridge 测试套件共用的 pytest 固件。"""
+```
+
+
+- [ ] **Step 1: 写失败测试**
+
+先按上面的清单补测试（每个编号至少一条），再改实现：
+
+- `tests/unit/test_rtsp.py`：对端停止读时写路径按 `timeout` 报错
+- `tests/unit/test_ntp.py`：precision 字段声明的是亚秒精度（`-23`）
+- `tests/unit/test_capture.py`：重复 `start()` 被拒、没有帧时 `start()` 报错、
+  退出码不是 `None`、降级链报错带原因
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_rtsp.py tests/unit/test_ntp.py tests/unit/test_capture.py -q`
+Expected: FAIL（此时实现还没改）
+
+- [ ] **Step 2: 改实现**
+
+按上面每个编号的「改法」改对应文件。**文件内容以本节给出的代码块为准，逐字节照抄**，
+不要自己重新组织代码。
+
+- [ ] **Step 3: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest -q`
+Expected: 全部 PASS（≥ 163 passed）
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add castbridge/sender/protocol/rtsp.py castbridge/sender/timing/ntp.py castbridge/sender/capture.py castbridge/core/cli.py castbridge/core/discovery.py castbridge/core/__init__.py castbridge/sender/__init__.py castbridge/sender/protocol/__init__.py castbridge/sender/timing/__init__.py tests/unit/test_rtsp.py tests/unit/test_ntp.py tests/unit/test_capture.py tests/unit/test_cli.py tests/conftest.py
+git commit -m "fix(sender): 给写路径加超时、修 NTP 精度并加固采集诊断"
 ```
