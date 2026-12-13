@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "castbridge"
+version = "0.1.0"
+description = "AirPlay 镜像投屏软件：PC 投到电视，苹果设备投到本机"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "zeroconf>=0.154.0",
+    "pyatv>=0.18.0",
+    "cryptography>=51.0.0",
+    "av>=19.0.0",
+    "sounddevice>=0.5.6",
+    "numpy>=2.5.0",
+]
+
+[project.optional-dependencies]
+# 仅 Windows 可用：WGC 与 DXGI 采集后端依赖
+windows = ["windows-capture>=2.0.1", "dxcam>=0.3.0"]
+dev = ["pytest>=9.2.0", "pytest-timeout>=2.4.0", "pyinstaller>=6.22.0"]
+
+[project.scripts]
+castbridge = "castbridge.core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["castbridge*"]
+
+[tool.setuptools.package-data]
+castbridge = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
