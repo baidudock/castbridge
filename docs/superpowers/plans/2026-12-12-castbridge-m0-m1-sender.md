@@ -67,6 +67,7 @@ docs/
 
 **Files:**
 - Create: `pyproject.toml`
+- Create: `LICENSE`（GPL-3.0 全文，从 https://www.gnu.org/licenses/gpl-3.0.txt 获取）
 - Create: `castbridge/__init__.py`
 - Create: `castbridge/py.typed`
 - Create: `castbridge/core/__init__.py`
@@ -88,16 +89,42 @@ docs/
 `tests/unit/test_package.py`：
 
 ```python
-def test_version_is_exposed():
-    import castbridge
+"""包级别的冒烟测试。"""
+
+from __future__ import annotations
+
+import importlib
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import castbridge
+
+SUBPACKAGES = [
+    "castbridge.core",
+    "castbridge.sender",
+    "castbridge.sender.protocol",
+    "castbridge.sender.timing",
+]
+
+
+def test_version_is_exposed() -> None:
+    """包暴露 __version__。"""
     assert castbridge.__version__ == "0.1.0"
 
 
-def test_subpackages_importable():
-    import castbridge.core
-    import castbridge.sender
-    import castbridge.sender.protocol
-    import castbridge.sender.timing
+def test_version_matches_pyproject() -> None:
+    """__version__ 与 pyproject.toml 的 project.version 必须一致。"""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    assert data["project"]["version"] == castbridge.__version__
+
+
+@pytest.mark.parametrize("module", SUBPACKAGES)
+def test_subpackages_importable(module: str) -> None:
+    """每个子包都能被导入，缺失时指名道姓地失败。"""
+    assert importlib.import_module(module) is not None
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -117,6 +144,8 @@ __version__ = "0.1.0"
 
 `castbridge/py.typed` 留空。其余 `__init__.py` 留空（`castbridge/core/__init__.py` 除外，它也可为空）。
 
+`LICENSE`：GPL-3.0 许可证全文。从 https://www.gnu.org/licenses/gpl-3.0.txt 下载到仓库根，文件名为 `LICENSE`。该文件必须随包分发——`license-files = ["LICENSE"]` 依赖它。
+
 `pyproject.toml`：
 
 ```toml
@@ -130,7 +159,8 @@ version = "0.1.0"
 description = "AirPlay 镜像投屏软件：PC 投到电视，苹果设备投到本机"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-license = { text = "GPL-3.0-only" }
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 dependencies = [
     "zeroconf>=0.154.0",
     "pyatv>=0.18.0",
