@@ -79,3 +79,11 @@ def test_dumps_matches_plistlib_byte_for_byte() -> None:
     for payload in payloads:
         expected = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY, sort_keys=False)
         assert dumps(payload) == expected, payload
+
+
+def test_dumps_folds_equal_scalars_like_plistlib() -> None:
+    """等值但不同实例的标量要按 (类型, 值) 折叠，与标准库一致。"""
+    payload = {"a": "dup", "b": "".join(["d", "u", "p"])}
+    expected = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    assert dumps(payload) == expected
+    assert loads(dumps(payload)) == payload
