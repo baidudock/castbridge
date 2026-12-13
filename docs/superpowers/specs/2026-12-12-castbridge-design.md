@@ -189,3 +189,38 @@ WGC/DXGI 采集 ──► GPU 纹理 ──► 硬编 H.264 ──► 封装密�
 - **计划 #3**：M3 + M4 —— 接收端集成、UI、打包发版
 
 每个计划独立走「写计划 → 实现 → 验证 → 提交」循环。
+
+## 12. M2 跨任务验收项（M1 收尾时记录）
+
+下面这些是 M1 结束前**已经定位、但必须等真电视在线才能定夺**的事项。M1 的验收口径是「假电视能出画面」，它们**不阻塞 M1 交付**；但 M2 的计划开头必须逐条处理，不能带着它们去联调。
+
+### 12.1 视频包线格式与真机格式的字段级分歧
+
+M1 的 `castbridge/sender/media/frames.py` 按 MirrorBridge（MIT，`github.com/draczer01/mirrorbridge` 的 `mirrorbridge/mirror/packets.py`）记录的线格式实现，但有 6 处与之不同。其中 2 处是**有意分歧**，4 处是**待定**。
+
+| 字段 | MirrorBridge | CastBridge（M1） | 性质 | M2 要做什么 |
+|---|---|---|---|---|
+| 头是否在密文内 | 头明文、作为 AAD | **头与负载一起密封** | **有意分歧**：把头也加密比明文头更稳；ChaCha20-Poly1305 本身支持 AAD，真机不认时再改成明文头 + AAD | 真机实测 |
+| size 字段（偏移 0） | `len(payload) + 16`（含 tag） | `len(payload)`（明文负载长） | **有意分歧**：与上一条绑定 | 随上一条一起定 |
+| data 帧 subtype（偏移 6..8） | `00 00` | `16 01` | **待定** | 按真机实测改 |
+| data 帧 偏移 16..24 | 全 0（宽高只写在 codec 包） | 写了宽高 | **待定** | 按真机实测改 |
+| codec 包 flags（偏移 5） | `0` | `0x10`（当成关键帧） | **待定** | 改为 0 |
+| codec 包时间戳（偏移 8..15） | **其后那个 IDR 的时间戳** | config tag 自己的时间戳（FFmpeg 通常给 0） | **待定**：真机会丢弃时间对不上的 codec 包 —— 丢错就拿不到 SPS/PPS，直接黑屏 | 改成「其后 IDR 的时间戳」 |
+
+> 参考来源是 MirrorBridge 对真机格式的**记录**，**没有在真机上验证过**。M2 以真机实测为准，不要照抄本表。
+
+### 12.2 传输与协议层的跨任务项
+
+- **RTSP interleaved 的 64KB 上限**：M1 用「按整包字节流切块 + 接收方按 128 字节头的逻辑负载总长攒齐」的流式读法。实测 1080p@60fps/15Mbps 的关键帧最大 982,033 字节、单 NAL 最大 130,370 字节（连按 NAL 切都不够）。**真电视若要求 MirrorBridge 式独立视频连接（`dataPort`）而不是 interleaved**，切块要换成整包直发 —— 接收方「读头 → 按总长攒齐」的读法不用改。
+- **加密算法与 nonce 长度**：M1 用 ChaCha20-Poly1305 + 12 字节 nonce（4 字节零 + 8 字节大端计数器）；MirrorBridge 用 8 字节 nonce 的 ChaCha20（pyatv 的 `Chacha20Cipher8byteNonce`）。真机认哪个，M2 实测。
+- **会话头**：真机可能要求 `X-Apple-Session-ID` 等会话头；M1 没发。
+- **SETUP 形态**：视频/音频的 SETUP 先后顺序、以及每条流用哪组 interleaved 通道，真机各不相同。M1 的 `castbridge/sender/probe.py` 只会**记录**形态，**没有接进** `MirrorSession.setup()`（那里仍是写死的 video → audio）；M2 要把记忆形态真正接上。
+- **NTP 接线**：M1 有 NTP 授时应答模块，但**没有接进镜像会话**。真电视用 NTP 安排每帧显示时刻，整秒量化会让 <300ms 的目标失效（已按 32.32 定点带上小数秒）。
+- **IPv6 字面量**：`rtsp://{address}:{port}/...` 对 IPv6 地址要加方括号（`rtsp://[fe80::1]:7000/...`）。M1 未处理。
+- **FairPlay**：只留接口不实现（见第 10 节）。
+
+### 12.3 采集与编码的跨任务项
+
+- **GDI 后端的分辨率语义**：GDI 走 FFmpeg `gdigrab`，`-video_size` 是 1:1 **裁剪**而不是缩放，也**不能放大**（请求尺寸超过虚拟桌面会直接报错退出）；WGC/DXGI 则是按显示器的原生分辨率。M2 要由「显示器枚举」统一产出 `{monitor_index, offset_x, offset_y, width, height}` 再喂给后端。
+- **编码器探测要缓存**：`probe_encoders()` 每次调用都会真起 4 个 FFmpeg 子进程（约 1.3 秒），M2 要在会话启动时缓存一次。
+- **采集帧的时间戳**用的是单调钟，不能直接与 NTP 对齐。

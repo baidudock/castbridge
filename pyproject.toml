@@ -36,3 +36,6 @@ castbridge = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# 单个用例超过 120 秒就判失败：没有超时的话，一个挂死的用例会直接把 CI 卡到
+# 流水线超时（例如等待一个永远不返回的 socket 读）。
+timeout = 120
