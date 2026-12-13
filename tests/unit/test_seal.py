@@ -71,11 +71,18 @@ def test_seal_raw_is_prefixed_with_counter() -> None:
 
 
 def test_seal_raw_puts_the_tag_in_the_last_16_bytes() -> None:
-    """Poly1305 tag 必须落在最后 16 字节 —— 接收端就是从尾部切它的。"""
+    """Poly1305 tag 必须落在最后 16 字节 —— 接收端就是从尾部切它的。
+
+    断言必须**直接比对 AEAD 出来的 tag**，不能拿 ``SealedFrame.from_bytes(raw).tag``
+    来比：from_bytes 自己就是从尾部切 16 字节当 tag 的，两边恒等、证明力为零 ——
+    把线格式改成 ``counter‖tag‖ciphertext`` 它照样绿。
+    """
     sealer = Sealer(b"k" * 32)
     raw = sealer.seal_raw(b"abc", 9)
     assert len(raw) == 8 + len(b"abc") + 16
-    assert raw[-16:] == SealedFrame.from_bytes(raw).tag
+    assert raw[-16:] == sealer.seal(b"abc", 9).tag
+    # 往返：尾部那 16 字节必须真的能当 tag 用
+    assert sealer.open(SealedFrame.from_bytes(raw)) == b"abc"
 
 
 def test_seal_rejects_a_counter_out_of_range() -> None:

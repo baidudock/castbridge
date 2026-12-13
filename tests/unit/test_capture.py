@@ -150,6 +150,56 @@ def test_wgc_backend_passes_one_based_monitor_index(
     assert captured["handlers"] == ["on_frame_arrived", "on_closed"]
 
 
+def test_wgc_backend_start_refuses_to_run_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WGC 采集已经在跑时再 start() 必须被拒，否则会漏掉一个采集线程。"""
+    module = pytest.importorskip("windows_capture")
+
+    class FakeCapture:
+        """假的 WGC 采集对象。"""
+
+        def __init__(self, **kwargs: object) -> None:
+            """忽略参数。"""
+
+        def event(self, handler) -> None:
+            """忽略回调注册。"""
+
+        def start_free_threaded(self) -> None:
+            """假装起了采集线程。"""
+
+    monkeypatch.setattr(module, "WindowsCapture", FakeCapture)
+    backend = WgcBackend(monitor_index=0)
+    backend.start()
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_dxgi_backend_start_refuses_to_run_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DXGI 采集已经在跑时再 start() 必须被拒，否则会漏掉一个抓桌面的相机。"""
+    module = pytest.importorskip("dxcam")
+
+    class FakeCamera:
+        """假的 DXGI 相机。"""
+
+        def release(self) -> None:
+            """假装释放。"""
+
+    monkeypatch.setattr(module, "create", lambda **kwargs: FakeCamera())
+    backend = DxgiBackend(monitor_index=0)
+    backend.start()
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
 def test_dxgi_backend_matches_installed_dxcam() -> None:
     """DXGI 后端用到的 dxcam API 必须与已装版本对得上。"""
     module = pytest.importorskip("dxcam")
