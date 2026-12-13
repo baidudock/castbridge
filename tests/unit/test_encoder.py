@@ -107,6 +107,19 @@ def test_build_capture_command_gdi_pins_video_size() -> None:
     assert command.index("-video_size") < command.index("-i")
 
 
+def test_build_capture_command_gdi_passes_offsets() -> None:
+    """GDI 采集要能指定裁剪原点，否则第二块显示器就整个丢了。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi", offset_x=1920, offset_y=0)
+    assert command[command.index("-offset_x") + 1] == "1920"
+    assert command[command.index("-offset_y") + 1] == "0"
+    # 采集选项必须排在 -i 之前
+    assert command.index("-offset_x") < command.index("-i")
+    assert command.index("-offset_y") < command.index("-i")
+
+
 def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

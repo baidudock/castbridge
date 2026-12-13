@@ -6,11 +6,15 @@ GDI 走 FFmpeg 的 gdigrab 子进程。
 
 from __future__ import annotations
 
+import os
+import queue
 import subprocess
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import IO
 
 from castbridge.core.logging import get_logger
 
@@ -138,6 +142,7 @@ class DxgiBackend(CaptureBackend):
         )
 
     def grab(self) -> CaptureFrame | None:
+        """抓取一帧；桌面没有变化时返回 None。"""
         if self._camera is None:
             return None
         array = self._camera.grab()
@@ -151,6 +156,7 @@ class DxgiBackend(CaptureBackend):
         )
 
     def stop(self) -> None:
+        """释放 dxcam 相机。"""
         if self._camera is not None:
             try:
                 self._camera.release()
@@ -160,37 +166,88 @@ class DxgiBackend(CaptureBackend):
 
 
 class GdiBackend(CaptureBackend):
-    """FFmpeg gdigrab 子进程后端。"""
+    """FFmpeg gdigrab 子进程后端。
+
+    gdigrab 抓的是**整个虚拟桌面**，``-video_size`` 只是从 ``-offset_x/-offset_y``
+    指定的原点开始裁一块 ``width x height`` 的区域 —— 它是 1:1 **裁剪**而不是缩放，
+    也不能放大：请求尺寸超过虚拟桌面时 FFmpeg 会直接报错退出。
+
+    帧由后台线程从管道读出来放进有界队列：主线程的 ``grab()`` 不直接读管道，
+    否则 FFmpeg 一卡住，发送会话就再也退不出来。队列满了丢最旧的帧 —— 迟到的画面
+    对实时投屏没有价值，但不能让它把采集端堵死。
+    """
 
     name = "gdi"
 
-    def __init__(self, width: int = 1920, height: int = 1080, fps: int = 60) -> None:
-        """记录采集分辨率与帧率。"""
+    def __init__(
+        self,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 60,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        queue_size: int = 4,
+        read_timeout: float = 2.0,
+        startup_timeout: float = 2.0,
+    ) -> None:
+        """记录采集分辨率、帧率、裁剪原点与队列参数。"""
         self.width = width
         self.height = height
         self.fps = fps
+        self.offset_x = offset_x
+        self.offset_y = offset_y
+        self.queue_size = queue_size
+        self.read_timeout = read_timeout
+        self.startup_timeout = startup_timeout
         self._process: subprocess.Popen[bytes] | None = None
+        self._frames: queue.Queue[bytes] = queue.Queue(maxsize=max(1, queue_size))
+        self._reader: threading.Thread | None = None
+        self._stderr: IO[bytes] | None = None
+        self._error: str | None = None
+
+    @property
+    def pending_frames(self) -> int:
+        """当前排队等待发送的帧数。"""
+        return self._frames.qsize()
 
     def start(self) -> None:
-        """拉起 FFmpeg gdigrab 子进程采集桌面。"""
+        """拉起 FFmpeg gdigrab 子进程采集桌面，并在后台线程读取帧。"""
         from castbridge.sender.encoder import EncodeParams, build_capture_command
 
         params = EncodeParams(
             width=self.width, height=self.height, fps=self.fps, bitrate_kbps=0,
             encoder="libx264",
         )
+        # stderr 必须留下来：FFmpeg 启动失败时（比如请求尺寸超过虚拟桌面），
+        # 唯一的线索就在这里，丢进 DEVNULL 就只剩"没帧"这种没法定位的现象。
+        self._stderr = tempfile.TemporaryFile()
+        self._frames = queue.Queue(maxsize=max(1, self.queue_size))
+        self._error = None
         self._process = subprocess.Popen(
-            build_capture_command(params, "gdi"),
+            build_capture_command(
+                params,
+                "gdi",
+                offset_x=self.offset_x,
+                offset_y=self.offset_y,
+            ),
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=self._stderr,
         )
+        self._reader = threading.Thread(
+            target=self._read_loop, name="castbridge-gdi-reader", daemon=True
+        )
+        self._reader.start()
+        self._wait_startup()
 
     def grab(self) -> CaptureFrame | None:
-        if self._process is None or self._process.stdout is None:
+        """取一帧；采集进程已经死掉时抛 RuntimeError。"""
+        if self._process is None:
             return None
-        size = self.width * self.height * 4
-        data = self._process.stdout.read(size)
-        if not data or len(data) < size:
+        self._raise_if_failed()
+        try:
+            data = self._frames.get(timeout=self.read_timeout)
+        except queue.Empty:
+            self._raise_if_failed()
             return None
         return CaptureFrame(
             width=self.width,
@@ -200,23 +257,138 @@ class GdiBackend(CaptureBackend):
         )
 
     def stop(self) -> None:
-        if self._process is not None:
-            self._process.kill()
-            self._process.wait(timeout=5)
-            self._process = None
+        """停止采集：结束子进程、回收读取线程并释放 stderr 临时文件。"""
+        process, self._process = self._process, None
+        reader, self._reader = self._reader, None
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                LOGGER.warning("gdigrab 子进程没有按时退出")
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=2)
+        stderr, self._stderr = self._stderr, None
+        if stderr is not None:
+            try:
+                stderr.close()
+            except OSError:
+                pass
+
+    def _read_loop(self) -> None:
+        """后台线程：不停地从管道读固定长度的帧，放进有界队列。"""
+        process = self._process
+        if process is None or process.stdout is None:
+            return
+        size = self.width * self.height * 4
+        try:
+            while True:
+                data = process.stdout.read(size)
+                if not data or len(data) < size:
+                    break
+                self._push(data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self._error is None:
+                self._error = self._describe_exit(process)
+
+    def _push(self, data: bytes) -> None:
+        """把一帧放进队列；队列满了就丢最旧的一帧。"""
+        try:
+            self._frames.put_nowait(data)
+        except queue.Full:
+            try:
+                self._frames.get_nowait()
+                self._frames.put_nowait(data)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _wait_startup(self) -> None:
+        """等第一帧到货或子进程死掉，确认这次采集真的起来了。
+
+        FFmpeg 启动失败是**立刻**退出的（例如请求尺寸超过虚拟桌面），必须在这里
+        就把错误抛出去，采集后端的降级链才兜得住这种失败。
+        """
+        process = self._process
+        if process is None:
+            return
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(self._describe_exit(process))
+            if not self._frames.empty():
+                return
+            time.sleep(0.02)
+
+    def _raise_if_failed(self) -> None:
+        """采集子进程已经死掉时抛出 RuntimeError，带上退出码与 stderr 尾巴。"""
+        process = self._process
+        if process is None:
+            return
+        if process.poll() is None and self._error is None:
+            return
+        raise RuntimeError(self._error or self._describe_exit(process))
+
+    def _describe_exit(self, process: subprocess.Popen[bytes]) -> str:
+        """描述采集子进程的退出情况：退出码 + stderr 尾巴。"""
+        code = process.poll()
+        return f"gdigrab 采集进程已退出（退出码 {code}）：{self._stderr_tail()}"
+
+    def _stderr_tail(self, limit: int = 500) -> str:
+        """取 FFmpeg 的 stderr 尾部，用来定位启动失败的原因。"""
+        stderr = self._stderr
+        if stderr is None:
+            return ""
+        try:
+            stderr.seek(0, os.SEEK_END)
+            size = stderr.tell()
+            stderr.seek(max(0, size - limit))
+            data = stderr.read()
+        except (OSError, ValueError):
+            return ""
+        return data.decode("utf-8", "replace").strip()
 
 
-def select_backend(preferred: str | None = None) -> CaptureBackend:
-    """选择采集后端。preferred 为 None 时按 WGC → DXGI → GDI 降级。"""
+def select_backend(
+    preferred: str | None = None,
+    *,
+    monitor_index: int = 0,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> CaptureBackend:
+    """选择采集后端。preferred 为 None 时按 WGC → DXGI → GDI 降级。
+
+    ``monitor_index`` 给 WGC/DXGI 用；``offset_x`` / ``offset_y`` 给 GDI 用，
+    用来指定在虚拟桌面里裁剪哪一块。
+    """
     if preferred is not None and preferred not in BACKEND_NAMES:
         raise ValueError(f"未知采集后端 {preferred!r}，可选：{BACKEND_NAMES}")
     order = (preferred,) if preferred is not None else BACKEND_NAMES
     for name in order:
-        backend = {"wgc": WgcBackend, "dxgi": DxgiBackend, "gdi": GdiBackend}[name]()
+        backend: CaptureBackend
+        if name == "gdi":
+            backend = GdiBackend(offset_x=offset_x, offset_y=offset_y)
+        else:
+            backend = {"wgc": WgcBackend, "dxgi": DxgiBackend}[name](
+                monitor_index=monitor_index
+            )
         try:
             backend.start()
         except Exception:  # noqa: BLE001 - 换下一个后端
             LOGGER.warning("采集后端 %s 不可用，尝试下一个", name, exc_info=True)
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001 - 清理失败不影响换下一个
+                LOGGER.debug("清理失败的采集后端时出错", exc_info=True)
             continue
         LOGGER.info("使用采集后端 %s", name)
         return backend

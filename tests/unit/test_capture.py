@@ -1,4 +1,6 @@
 import inspect
+import threading
+import time
 
 import pytest
 
@@ -9,6 +11,59 @@ from castbridge.sender.capture import (
     WgcBackend,
     select_backend,
 )
+
+
+class _FakePipe:
+    """模拟一个可读的字节管道。"""
+
+    def __init__(self, chunks: list[bytes] | None = None, blocking: bool = True) -> None:
+        """记下要依次吐出的数据，以及没有数据时是否阻塞。"""
+        self._chunks = list(chunks or [])
+        self._blocking = blocking
+        self._closed = threading.Event()
+
+    def read(self, size: int) -> bytes:
+        """吐出下一块数据；没有数据时阻塞到管道关闭（非阻塞模式直接返回 EOF）。"""
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._blocking:
+            self._closed.wait(timeout=5)
+        return b""
+
+    def close(self) -> None:
+        """关闭管道，唤醒阻塞中的读取。"""
+        self._closed.set()
+
+
+class _FakePopen:
+    """模拟一个 FFmpeg 子进程。"""
+
+    def __init__(
+        self,
+        command: list[str],
+        stdout: object = None,
+        stderr: object = None,
+        returncode: int | None = None,
+    ) -> None:
+        """记下命令、管道与退出码。"""
+        self.command = command
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+    def poll(self) -> int | None:
+        """返回退出码；None 表示还活着。"""
+        return self.returncode
+
+    def kill(self) -> None:
+        """杀掉进程。"""
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        """等待进程结束。"""
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
 
 
 def test_backend_names_are_fixed() -> None:
@@ -87,3 +142,104 @@ def test_dxgi_backend_matches_installed_dxcam() -> None:
     from dxcam.types import ColorMode
 
     assert "BGRA" in ColorMode.__args__
+
+
+def test_gdi_backend_reports_dead_capture_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FFmpeg 立刻退出时后端必须报错，不能静默地永远出不了帧。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=64, height=64, fps=1, startup_timeout=1.0)
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_select_backend_gives_up_when_gdi_capture_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GDI 采集启动失败时不能假装可用 —— 降级链要兜住它。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    with pytest.raises(RuntimeError):
+        select_backend("gdi")
+
+
+def test_gdi_backend_grab_returns_none_without_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """管道里没有帧时 grab() 要返回 None，不能一直阻塞。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=64, height=64, fps=1, read_timeout=0.2, startup_timeout=0.1
+    )
+    backend.start()
+    try:
+        assert backend.grab() is None
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_reads_frames_from_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后台线程读到的帧要能从 grab() 拿到。"""
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=60, read_timeout=1.0, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        captured = backend.grab()
+        assert captured is not None
+        assert captured.pixels == frame
+        assert (captured.width, captured.height) == (8, 8)
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_drops_oldest_frames_when_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """队列满了要丢最旧的帧，不能把采集端堵死。"""
+    frame = b"\x07" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame] * 5), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=60, queue_size=2, read_timeout=0.5, startup_timeout=0.5
+    )
+    backend.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while backend.pending_frames < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert backend.pending_frames == 2
+    finally:
+        backend.stop()

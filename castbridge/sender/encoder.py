@@ -167,9 +167,17 @@ def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[s
 
 
 def build_capture_command(
-    params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg"
+    params: EncodeParams,
+    backend: str,
+    ffmpeg: str = "ffmpeg",
+    offset_x: int = 0,
+    offset_y: int = 0,
 ) -> list[str]:
-    """构造采集到原始像素的 FFmpeg 命令行（仅 GDI 后端用）。"""
+    """构造采集到原始像素的 FFmpeg 命令行（仅 GDI 后端用）。
+
+    ``offset_x`` / ``offset_y`` 是裁剪原点在**虚拟桌面**里的像素坐标，用来选第二块
+    显示器：gdigrab 抓的是整个虚拟桌面，``-video_size`` 只是从原点裁一块出来。
+    """
     if backend != "gdi":
         raise ValueError(f"只有 gdi 后端用 FFmpeg 采集，收到 {backend!r}")
     return [
@@ -183,8 +191,14 @@ def build_capture_command(
         str(params.fps),
         # 必须钉死帧尺寸：gdigrab 默认输出整个虚拟桌面（本机是 3840x1080），
         # 而 GdiBackend.grab() 按 width*height*4 读固定长度，尺寸对不上就永久错位。
+        # 注意 -video_size 是 1:1 **裁剪**而不是缩放：它不能放大，
+        # 请求尺寸超过虚拟桌面时 FFmpeg 会直接报错退出。
         "-video_size",
         f"{params.width}x{params.height}",
+        "-offset_x",
+        str(offset_x),
+        "-offset_y",
+        str(offset_y),
         "-i",
         "desktop",
         "-pix_fmt",
