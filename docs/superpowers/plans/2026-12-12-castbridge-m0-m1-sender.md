@@ -187,6 +187,9 @@ castbridge = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# 单个用例超过 120 秒就判失败：没有超时的话，一个挂死的用例会直接把 CI 卡到
+# 流水线超时（例如等待一个永远不返回的 socket 读）。
+timeout = 120
 ```
 
 `.github/workflows/ci.yml`：
@@ -264,6 +267,10 @@ git commit -m "feat(core): 初始化仓库骨架、打包元数据与 CI"
 `tests/unit/test_logging.py`：
 
 ```python
+"""结构化日志与管线时延统计的单元测试。"""
+
+from __future__ import annotations
+
 import logging
 from pathlib import Path
 
@@ -455,6 +462,10 @@ git commit -m "feat(core): 新增结构化日志与管线时延统计"
 `tests/unit/test_config.py`：
 
 ```python
+"""用户设置与配对凭据持久化的单元测试。"""
+
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -772,6 +783,10 @@ git commit -m "feat(core): 新增设置与配对凭据持久化"
 `tests/unit/test_discovery.py`：
 
 ```python
+"""mDNS 发现 AirPlay 接收端的单元测试。"""
+
+from __future__ import annotations
+
 import pytest
 import zeroconf
 
