@@ -144,6 +144,12 @@ def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
         code = 1 if encoder == "h264_nvenc" else 0
         return subprocess.CompletedProcess(command, code, b"", b"")
 
+    # probe_encoders() 第一步是 shutil.which(ffmpeg)：找不到就直接返回空列表。
+    # 托管 runner 的 PATH 上没有 ffmpeg，用例必须自己把这一步挡掉，否则
+    # 断言的是 [] 而不是「剔除运行期失败的候选」。
+    monkeypatch.setattr(
+        "castbridge.sender.encoder.shutil.which", lambda name: f"/fake/bin/{name}"
+    )
     monkeypatch.setattr("castbridge.sender.encoder._run_ffmpeg", fake_run)
     assert probe_encoders() == ["h264_qsv", "h264_mf", "libx264"]
     assert probed == list(ENCODER_CANDIDATES)

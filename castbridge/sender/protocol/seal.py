@@ -27,9 +27,22 @@ def derive_session_key(shared_secret: bytes, salt: bytes, info: bytes) -> bytes:
     ).derive(shared_secret)
 
 
+def _counter_bytes(counter: int) -> bytes:
+    """把计数器编成 8 字节大端；非法值在这里就被挡住。
+
+    计数器必须是 0..2**64-1 的整数。越界时 struct 抛的是英文的 struct.error，
+    那种异常既不继承 ValueError、也没有中文说明，调用方既接不住也看不懂。
+    """
+    if isinstance(counter, bool) or not isinstance(counter, int):
+        raise TypeError(f"计数器必须是整数，收到 {type(counter).__name__}")
+    if not 0 <= counter <= 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"计数器必须在 0 到 2**64-1 之间，收到 {counter}")
+    return struct.pack(">Q", counter)
+
+
 def _nonce(counter: int) -> bytes:
     """计数器转 12 字节 nonce：4 字节零 + 8 字节大端计数器。"""
-    return b"\x00" * 4 + struct.pack(">Q", counter)
+    return b"\x00" * 4 + _counter_bytes(counter)
 
 
 @dataclass(frozen=True)
@@ -42,7 +55,7 @@ class SealedFrame:
 
     def to_bytes(self) -> bytes:
         """序列化为 counter||ciphertext||tag 的连续字节。"""
-        return struct.pack(">Q", self.counter) + self.ciphertext + self.tag
+        return _counter_bytes(self.counter) + self.ciphertext + self.tag
 
     @staticmethod
     def from_bytes(data: bytes) -> SealedFrame:

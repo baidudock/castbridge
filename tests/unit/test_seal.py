@@ -1,3 +1,4 @@
+import pytest
 from cryptography.exceptions import InvalidTag
 
 from castbridge.sender.protocol.seal import (
@@ -67,3 +68,20 @@ def test_seal_raw_is_prefixed_with_counter() -> None:
     raw = sealer.seal_raw(b"abc", 9)
     assert int.from_bytes(raw[:8], "big") == 9
     assert len(raw) > 8
+
+
+def test_seal_raw_puts_the_tag_in_the_last_16_bytes() -> None:
+    """Poly1305 tag 必须落在最后 16 字节 —— 接收端就是从尾部切它的。"""
+    sealer = Sealer(b"k" * 32)
+    raw = sealer.seal_raw(b"abc", 9)
+    assert len(raw) == 8 + len(b"abc") + 16
+    assert raw[-16:] == SealedFrame.from_bytes(raw).tag
+
+
+def test_seal_rejects_a_counter_out_of_range() -> None:
+    """计数器越界必须抛 ValueError，而不是 struct 抛的英文异常。"""
+    sealer = Sealer(b"k" * 32)
+    with pytest.raises(ValueError):
+        sealer.seal(b"data", -1)
+    with pytest.raises(ValueError):
+        sealer.seal(b"data", 1 << 64)

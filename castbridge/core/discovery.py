@@ -43,7 +43,13 @@ class AirPlayReceiver:
 
 
 def _parse_features(raw: str) -> int:
-    """解析 features 位掩码，支持 0x 前缀十六进制、裸十六进制与十进制。"""
+    """解析 features 位掩码。
+
+    真实设备发的是 ``0x`` 前缀的十六进制（``0x5A7FFFF7``）或十进制，两种都能
+    正确解析。注意**裸十六进制按十进制解读**：``int(raw, 0)`` 只在没有前缀时
+    才当十进制，所以 ``"4001"`` 解析成 4001 而不是 0x4001 —— 不要依赖裸
+    十六进制这种写法。
+    """
     raw = (raw or "").strip()
     if not raw:
         return 0

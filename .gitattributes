@@ -1,0 +1,6 @@
+# 仓库里的文本一律以 LF 存储与检出。
+#
+# 本机 git 配了 core.autocrlf=true，没有 .gitattributes 时 Windows 重新
+# checkout 会得到 CRLF 工作区，破坏本项目「计划代码块 ↔ 工作区文件逐字节
+# 对拍」的纪律（预演脚本与审查都按 LF 口径比对）。
+* text=auto eol=lf

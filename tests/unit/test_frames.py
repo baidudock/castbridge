@@ -115,6 +115,13 @@ def test_split_packet_rejects_a_limit_smaller_than_the_header() -> None:
         split_packet(b"", max_size=VIDEO_HEADER_SIZE)
 
 
+def test_video_packet_tolerates_a_negative_timestamp() -> None:
+    """负时间戳不能把 struct 炸掉 —— 发送热路径不能被一个英文异常打断。"""
+    frame = MirrorFrame("frame", KEYFRAME_PAYLOAD, True, -1)
+    packet = build_video_packet(frame, 320, 240)
+    assert struct.unpack_from("<Q", packet, 8)[0] == 0xFFFFFFFFFFFFFFFF
+
+
 def test_video_stream_splits_oversized_frames() -> None:
     """视频流要把超大的视频包切开，否则 RTSP interleaved 装不下。"""
     payload = b"\x01" * (MAX_VIDEO_PACKET_SIZE + 100)

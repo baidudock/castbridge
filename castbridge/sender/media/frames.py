@@ -71,7 +71,9 @@ def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes:
     header[4] = KIND_CODEC if frame.kind == "codec" else KIND_DATA
     header[5] = FLAG_KEYFRAME if frame.keyframe else 0
     header[6:8] = SUBTYPE_H264
-    struct.pack_into("<Q", header, 8, frame.timestamp_ms)
+    # 时间戳字段是无符号 64 位：万一上游递来个负数，也要能写进去 ——
+    # 不能让 struct 抛一个英文的 struct.error 把发送热路径打断。
+    struct.pack_into("<Q", header, 8, frame.timestamp_ms & 0xFFFFFFFFFFFFFFFF)
     struct.pack_into("<ff", header, 16, float(width), float(height))
     return bytes(header) + frame.payload
 

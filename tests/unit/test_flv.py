@@ -53,3 +53,43 @@ def test_video_tag_dataclass_defaults() -> None:
     tag = VideoTag("frame", 1, 2, False, b"x")
     assert tag.pts_ms == 2
     assert tag.keyframe is False
+
+
+def test_reader_keeps_timestamps_unsigned() -> None:
+    """FLV 的时间戳是无符号的：超过 2**31 毫秒（约 24.85 天）不能变成负数。
+
+    负时间戳会一路带到发送热路径，把视频包的无符号 64 位时间戳字段炸掉。
+    """
+    stream = (
+        write_header()
+        + write_video_tag("frame", 0x80000000, b"\xaa\xbb", keyframe=True)
+    )
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert len(tags) == 1
+    assert tags[0].dts_ms == 0x80000000
+    assert tags[0].pts_ms == 0x80000000
+
+
+def test_reader_clamps_a_negative_composition_offset() -> None:
+    """合成时间偏移把 pts 推成负数时要夹到 0，不能把负数带到下游。"""
+    stream = (
+        write_header()
+        + write_video_tag(
+            "frame", 0, b"\x00\x00\x00\x02\x65", keyframe=True, cts_ms=-100
+        )
+    )
+    reader = FlvReader()
+    tags = reader.feed(stream)
+    assert len(tags) == 1
+    assert tags[0].pts_ms == 0
+
+
+def test_end_tag_uses_the_keyframe_frame_type() -> None:
+    """序列结束包的帧类型字节必须是 0x17（FFmpeg 实测就是这么写的）。
+
+    tag 布局：11 字节 tag 头 + 1 字节帧类型/codec + 1 字节 AVCVideoPacketType。
+    """
+    tag = write_video_tag("end", 0, b"")
+    assert tag[11] == 0x17
+    assert tag[12] == 2
