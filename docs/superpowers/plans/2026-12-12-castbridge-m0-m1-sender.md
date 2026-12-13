@@ -2599,7 +2599,7 @@ git commit -m "feat(sender): 新增最小 bplist00 写入器"
   - `class RtspClient`：`__init__(address: str, port: int = 7000, timeout: float = 5.0)`；`async def connect() -> None`；`async def request(req: RtspRequest) -> RtspResponse`；`async def announce(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def setup(url: str, headers: dict[str, str]) -> RtspResponse`；`async def record(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def flush(headers: dict[str, str]) -> RtspResponse`；`async def send_interleaved(channel: int, payload: bytes) -> None`；`async def close() -> None`
   - `build_request_line(method: str, url: str, cseq: int) -> bytes`
   - `parse_response(raw: bytes) -> RtspResponse`
-  - `content_length(head: bytes) -> int`（从**响应头**取 Content-Length，缺失或非法时返回 0）
+  - `content_length(head: bytes) -> int`（从**报文头**取 Content-Length，请求/响应都适用；缺失或非法时返回 0）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -2703,6 +2703,48 @@ def test_client_sends_request_over_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
     assert b"ANNOUNCE" in sent["data"]
     assert b"$\x00\x00\x02\xaa\xbb" in sent["data"]
     assert sent["data"].count(b"CSeq:") == 1
+
+
+def test_client_requests_include_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """请求 URL 必须带上端口：省略端口等于用默认的 554，真电视会拒绝这次会话。"""
+    sent: dict[str, bytes] = {}
+
+    class FakeStream:
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+
+        async def readexactly(self, count: int) -> bytes:
+            return b""
+
+        def write(self, data: bytes) -> None:
+            sent["data"] = sent.get("data", b"") + data
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeStream, FakeStream]:
+        return FakeStream(), FakeStream()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario() -> None:
+        client = RtspClient("1.2.3.4", port=7000)
+        await client.connect()
+        await client.announce({}, b"")
+        await client.record({}, b"")
+        await client.flush({})
+        await client.close()
+
+    asyncio.run(scenario())
+    assert b"ANNOUNCE rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+    assert b"RECORD rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+    assert b"FLUSH rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
 
 
 def test_client_reads_response_body_by_response_content_length(
@@ -2825,7 +2867,7 @@ def parse_response(raw: bytes) -> RtspResponse:
 
 
 def content_length(head: bytes) -> int:
-    """从**响应头**里取 Content-Length；缺失或非法时按 0 处理。"""
+    """从**报文头**里取 Content-Length（请求/响应都适用）；缺失或非法时按 0 处理。"""
     for line in head.decode("utf-8", "replace").split("\r\n")[1:]:
         key, sep, value = line.partition(":")
         if sep and key.strip().lower() == "content-length":
@@ -2893,10 +2935,18 @@ class RtspClient:
         LOGGER.debug("%s -> %s", req.method, response.status)
         return response
 
+    def _live_url(self) -> str:
+        """返回会话用的 RTSP URL。
+
+        端口必须写出来：省略端口等于用默认的 554，而 AirPlay 的 RTSP 在 7000，
+        真电视会直接拒绝这个请求。
+        """
+        return f"rtsp://{self.address}:{self.port}/live"
+
     async def announce(self, headers: dict[str, str], body: bytes) -> RtspResponse:
         """发送 ANNOUNCE 请求。"""
         return await self.request(
-            RtspRequest("ANNOUNCE", f"rtsp://{self.address}/live", headers, body)
+            RtspRequest("ANNOUNCE", self._live_url(), headers, body)
         )
 
     async def setup(self, url: str, headers: dict[str, str]) -> RtspResponse:
@@ -2906,13 +2956,13 @@ class RtspClient:
     async def record(self, headers: dict[str, str], body: bytes) -> RtspResponse:
         """发送 RECORD 请求。"""
         return await self.request(
-            RtspRequest("RECORD", f"rtsp://{self.address}/live", headers, body)
+            RtspRequest("RECORD", self._live_url(), headers, body)
         )
 
     async def flush(self, headers: dict[str, str]) -> RtspResponse:
         """发送 FLUSH 请求。"""
         return await self.request(
-            RtspRequest("FLUSH", f"rtsp://{self.address}/live", headers, b"")
+            RtspRequest("FLUSH", self._live_url(), headers, b"")
         )
 
     async def send_interleaved(self, channel: int, payload: bytes) -> None:
@@ -2940,7 +2990,7 @@ class RtspClient:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_rtsp.py -q`
-Expected: PASS（6 passed）
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -3257,8 +3307,8 @@ git commit -m "feat(sender): 新增 NTP 授时应答"
     - `class CaptureBackend`（抽象基类）：`name: str` 属性；`start() -> None`；`grab() -> CaptureFrame | None`；`stop() -> None`
     - `class WgcBackend(CaptureBackend)`（基于 `windows_capture`）
     - `class DxgiBackend(CaptureBackend)`（基于 `dxcam`）
-    - `class GdiBackend(CaptureBackend)`（基于 FFmpeg `gdigrab` 子进程）
-    - `def select_backend(preferred: str | None = None) -> CaptureBackend`（按 WGC → DXGI → GDI 降级；`preferred` 非法时抛 `ValueError`）
+    - `class GdiBackend(CaptureBackend)`（基于 FFmpeg `gdigrab` 子进程；`__init__(width=1920, height=1080, fps=60, offset_x=0, offset_y=0, queue_size=4, read_timeout=2.0, startup_timeout=2.0)`；属性 `pending_frames`）
+    - `def select_backend(preferred: str | None = None, *, monitor_index: int = 0, offset_x: int = 0, offset_y: int = 0) -> CaptureBackend`（按 WGC → DXGI → GDI 降级；`preferred` 非法时抛 `ValueError`）
     - `BACKEND_NAMES = ("wgc", "dxgi", "gdi")`
   - `castbridge/sender/encoder.py`：
     - `ENCODER_CANDIDATES = ("h264_qsv", "h264_nvenc", "h264_mf", "libx264")`
@@ -3266,7 +3316,7 @@ git commit -m "feat(sender): 新增 NTP 授时应答"
     - `def probe_encoders(ffmpeg: str = "ffmpeg") -> list[str]`（返回本机**真正能跑起来**的候选，按候选顺序；只按 `ffmpeg -encoders` 过滤会漏掉驱动层不可用的，因此对每个候选真实编码一帧再剔除）
     - `@dataclass(frozen=True) class EncodeParams`：`width: int`、`height: int`、`fps: int`、`bitrate_kbps: int`、`encoder: str`
     - `def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[str]`（输出 `-f flv -` 的 FFmpeg 命令行）
-    - `def build_capture_command(params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg") -> list[str]`
+    - `def build_capture_command(params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg", offset_x: int = 0, offset_y: int = 0) -> list[str]`
 
 - [ ] **Step 1: 写失败测试**
 
@@ -3382,6 +3432,19 @@ def test_build_capture_command_gdi_pins_video_size() -> None:
     assert command.index("-video_size") < command.index("-i")
 
 
+def test_build_capture_command_gdi_passes_offsets() -> None:
+    """GDI 采集要能指定裁剪原点，否则第二块显示器就整个丢了。"""
+    params = EncodeParams(
+        width=1920, height=1080, fps=60, bitrate_kbps=15000, encoder="h264_mf"
+    )
+    command = build_capture_command(params, "gdi", offset_x=1920, offset_y=0)
+    assert command[command.index("-offset_x") + 1] == "1920"
+    assert command[command.index("-offset_y") + 1] == "0"
+    # 采集选项必须排在 -i 之前
+    assert command.index("-offset_x") < command.index("-i")
+    assert command.index("-offset_y") < command.index("-i")
+
+
 def test_probe_encoders_excludes_candidates_that_fail_at_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3423,6 +3486,8 @@ def test_probe_encoders_returns_empty_without_ffmpeg(
 
 ```python
 import inspect
+import threading
+import time
 
 import pytest
 
@@ -3433,6 +3498,59 @@ from castbridge.sender.capture import (
     WgcBackend,
     select_backend,
 )
+
+
+class _FakePipe:
+    """模拟一个可读的字节管道。"""
+
+    def __init__(self, chunks: list[bytes] | None = None, blocking: bool = True) -> None:
+        """记下要依次吐出的数据，以及没有数据时是否阻塞。"""
+        self._chunks = list(chunks or [])
+        self._blocking = blocking
+        self._closed = threading.Event()
+
+    def read(self, size: int) -> bytes:
+        """吐出下一块数据；没有数据时阻塞到管道关闭（非阻塞模式直接返回 EOF）。"""
+        if self._chunks:
+            return self._chunks.pop(0)
+        if self._blocking:
+            self._closed.wait(timeout=5)
+        return b""
+
+    def close(self) -> None:
+        """关闭管道，唤醒阻塞中的读取。"""
+        self._closed.set()
+
+
+class _FakePopen:
+    """模拟一个 FFmpeg 子进程。"""
+
+    def __init__(
+        self,
+        command: list[str],
+        stdout: object = None,
+        stderr: object = None,
+        returncode: int | None = None,
+    ) -> None:
+        """记下命令、管道与退出码。"""
+        self.command = command
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+    def poll(self) -> int | None:
+        """返回退出码；None 表示还活着。"""
+        return self.returncode
+
+    def kill(self) -> None:
+        """杀掉进程。"""
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        """等待进程结束。"""
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
 
 
 def test_backend_names_are_fixed() -> None:
@@ -3511,6 +3629,107 @@ def test_dxgi_backend_matches_installed_dxcam() -> None:
     from dxcam.types import ColorMode
 
     assert "BGRA" in ColorMode.__args__
+
+
+def test_gdi_backend_reports_dead_capture_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FFmpeg 立刻退出时后端必须报错，不能静默地永远出不了帧。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=64, height=64, fps=1, startup_timeout=1.0)
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_select_backend_gives_up_when_gdi_capture_dies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GDI 采集启动失败时不能假装可用 —— 降级链要兜住它。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    with pytest.raises(RuntimeError):
+        select_backend("gdi")
+
+
+def test_gdi_backend_grab_returns_none_without_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """管道里没有帧时 grab() 要返回 None，不能一直阻塞。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=64, height=64, fps=1, read_timeout=0.2, startup_timeout=0.1
+    )
+    backend.start()
+    try:
+        assert backend.grab() is None
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_reads_frames_from_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """后台线程读到的帧要能从 grab() 拿到。"""
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=60, read_timeout=1.0, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        captured = backend.grab()
+        assert captured is not None
+        assert captured.pixels == frame
+        assert (captured.width, captured.height) == (8, 8)
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_drops_oldest_frames_when_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """队列满了要丢最旧的帧，不能把采集端堵死。"""
+    frame = b"\x07" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame] * 5), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=60, queue_size=2, read_timeout=0.5, startup_timeout=0.5
+    )
+    backend.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while backend.pending_frames < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert backend.pending_frames == 2
+    finally:
+        backend.stop()
 ```
 
 > 注意：单元测试**不要**调用 `select_backend()`——它会真的拉起采集后端（GDI 还会启动 FFmpeg 子进程）。这里只构造后端对象检查接口。
@@ -3694,9 +3913,17 @@ def build_encode_command(params: EncodeParams, ffmpeg: str = "ffmpeg") -> list[s
 
 
 def build_capture_command(
-    params: EncodeParams, backend: str, ffmpeg: str = "ffmpeg"
+    params: EncodeParams,
+    backend: str,
+    ffmpeg: str = "ffmpeg",
+    offset_x: int = 0,
+    offset_y: int = 0,
 ) -> list[str]:
-    """构造采集到原始像素的 FFmpeg 命令行（仅 GDI 后端用）。"""
+    """构造采集到原始像素的 FFmpeg 命令行（仅 GDI 后端用）。
+
+    ``offset_x`` / ``offset_y`` 是裁剪原点在**虚拟桌面**里的像素坐标，用来选第二块
+    显示器：gdigrab 抓的是整个虚拟桌面，``-video_size`` 只是从原点裁一块出来。
+    """
     if backend != "gdi":
         raise ValueError(f"只有 gdi 后端用 FFmpeg 采集，收到 {backend!r}")
     return [
@@ -3710,8 +3937,14 @@ def build_capture_command(
         str(params.fps),
         # 必须钉死帧尺寸：gdigrab 默认输出整个虚拟桌面（本机是 3840x1080），
         # 而 GdiBackend.grab() 按 width*height*4 读固定长度，尺寸对不上就永久错位。
+        # 注意 -video_size 是 1:1 **裁剪**而不是缩放：它不能放大，
+        # 请求尺寸超过虚拟桌面时 FFmpeg 会直接报错退出。
         "-video_size",
         f"{params.width}x{params.height}",
+        "-offset_x",
+        str(offset_x),
+        "-offset_y",
+        str(offset_y),
         "-i",
         "desktop",
         "-pix_fmt",
@@ -3733,11 +3966,15 @@ GDI 走 FFmpeg 的 gdigrab 子进程。
 
 from __future__ import annotations
 
+import os
+import queue
 import subprocess
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import IO
 
 from castbridge.core.logging import get_logger
 
@@ -3865,6 +4102,7 @@ class DxgiBackend(CaptureBackend):
         )
 
     def grab(self) -> CaptureFrame | None:
+        """抓取一帧；桌面没有变化时返回 None。"""
         if self._camera is None:
             return None
         array = self._camera.grab()
@@ -3878,6 +4116,7 @@ class DxgiBackend(CaptureBackend):
         )
 
     def stop(self) -> None:
+        """释放 dxcam 相机。"""
         if self._camera is not None:
             try:
                 self._camera.release()
@@ -3887,37 +4126,88 @@ class DxgiBackend(CaptureBackend):
 
 
 class GdiBackend(CaptureBackend):
-    """FFmpeg gdigrab 子进程后端。"""
+    """FFmpeg gdigrab 子进程后端。
+
+    gdigrab 抓的是**整个虚拟桌面**，``-video_size`` 只是从 ``-offset_x/-offset_y``
+    指定的原点开始裁一块 ``width x height`` 的区域 —— 它是 1:1 **裁剪**而不是缩放，
+    也不能放大：请求尺寸超过虚拟桌面时 FFmpeg 会直接报错退出。
+
+    帧由后台线程从管道读出来放进有界队列：主线程的 ``grab()`` 不直接读管道，
+    否则 FFmpeg 一卡住，发送会话就再也退不出来。队列满了丢最旧的帧 —— 迟到的画面
+    对实时投屏没有价值，但不能让它把采集端堵死。
+    """
 
     name = "gdi"
 
-    def __init__(self, width: int = 1920, height: int = 1080, fps: int = 60) -> None:
-        """记录采集分辨率与帧率。"""
+    def __init__(
+        self,
+        width: int = 1920,
+        height: int = 1080,
+        fps: int = 60,
+        offset_x: int = 0,
+        offset_y: int = 0,
+        queue_size: int = 4,
+        read_timeout: float = 2.0,
+        startup_timeout: float = 2.0,
+    ) -> None:
+        """记录采集分辨率、帧率、裁剪原点与队列参数。"""
         self.width = width
         self.height = height
         self.fps = fps
+        self.offset_x = offset_x
+        self.offset_y = offset_y
+        self.queue_size = queue_size
+        self.read_timeout = read_timeout
+        self.startup_timeout = startup_timeout
         self._process: subprocess.Popen[bytes] | None = None
+        self._frames: queue.Queue[bytes] = queue.Queue(maxsize=max(1, queue_size))
+        self._reader: threading.Thread | None = None
+        self._stderr: IO[bytes] | None = None
+        self._error: str | None = None
+
+    @property
+    def pending_frames(self) -> int:
+        """当前排队等待发送的帧数。"""
+        return self._frames.qsize()
 
     def start(self) -> None:
-        """拉起 FFmpeg gdigrab 子进程采集桌面。"""
+        """拉起 FFmpeg gdigrab 子进程采集桌面，并在后台线程读取帧。"""
         from castbridge.sender.encoder import EncodeParams, build_capture_command
 
         params = EncodeParams(
             width=self.width, height=self.height, fps=self.fps, bitrate_kbps=0,
             encoder="libx264",
         )
+        # stderr 必须留下来：FFmpeg 启动失败时（比如请求尺寸超过虚拟桌面），
+        # 唯一的线索就在这里，丢进 DEVNULL 就只剩"没帧"这种没法定位的现象。
+        self._stderr = tempfile.TemporaryFile()
+        self._frames = queue.Queue(maxsize=max(1, self.queue_size))
+        self._error = None
         self._process = subprocess.Popen(
-            build_capture_command(params, "gdi"),
+            build_capture_command(
+                params,
+                "gdi",
+                offset_x=self.offset_x,
+                offset_y=self.offset_y,
+            ),
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=self._stderr,
         )
+        self._reader = threading.Thread(
+            target=self._read_loop, name="castbridge-gdi-reader", daemon=True
+        )
+        self._reader.start()
+        self._wait_startup()
 
     def grab(self) -> CaptureFrame | None:
-        if self._process is None or self._process.stdout is None:
+        """取一帧；采集进程已经死掉时抛 RuntimeError。"""
+        if self._process is None:
             return None
-        size = self.width * self.height * 4
-        data = self._process.stdout.read(size)
-        if not data or len(data) < size:
+        self._raise_if_failed()
+        try:
+            data = self._frames.get(timeout=self.read_timeout)
+        except queue.Empty:
+            self._raise_if_failed()
             return None
         return CaptureFrame(
             width=self.width,
@@ -3927,23 +4217,138 @@ class GdiBackend(CaptureBackend):
         )
 
     def stop(self) -> None:
-        if self._process is not None:
-            self._process.kill()
-            self._process.wait(timeout=5)
-            self._process = None
+        """停止采集：结束子进程、回收读取线程并释放 stderr 临时文件。"""
+        process, self._process = self._process, None
+        reader, self._reader = self._reader, None
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                LOGGER.warning("gdigrab 子进程没有按时退出")
+            if process.stdout is not None:
+                try:
+                    process.stdout.close()
+                except OSError:
+                    pass
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=2)
+        stderr, self._stderr = self._stderr, None
+        if stderr is not None:
+            try:
+                stderr.close()
+            except OSError:
+                pass
+
+    def _read_loop(self) -> None:
+        """后台线程：不停地从管道读固定长度的帧，放进有界队列。"""
+        process = self._process
+        if process is None or process.stdout is None:
+            return
+        size = self.width * self.height * 4
+        try:
+            while True:
+                data = process.stdout.read(size)
+                if not data or len(data) < size:
+                    break
+                self._push(data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if self._error is None:
+                self._error = self._describe_exit(process)
+
+    def _push(self, data: bytes) -> None:
+        """把一帧放进队列；队列满了就丢最旧的一帧。"""
+        try:
+            self._frames.put_nowait(data)
+        except queue.Full:
+            try:
+                self._frames.get_nowait()
+                self._frames.put_nowait(data)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _wait_startup(self) -> None:
+        """等第一帧到货或子进程死掉，确认这次采集真的起来了。
+
+        FFmpeg 启动失败是**立刻**退出的（例如请求尺寸超过虚拟桌面），必须在这里
+        就把错误抛出去，采集后端的降级链才兜得住这种失败。
+        """
+        process = self._process
+        if process is None:
+            return
+        deadline = time.monotonic() + self.startup_timeout
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(self._describe_exit(process))
+            if not self._frames.empty():
+                return
+            time.sleep(0.02)
+
+    def _raise_if_failed(self) -> None:
+        """采集子进程已经死掉时抛出 RuntimeError，带上退出码与 stderr 尾巴。"""
+        process = self._process
+        if process is None:
+            return
+        if process.poll() is None and self._error is None:
+            return
+        raise RuntimeError(self._error or self._describe_exit(process))
+
+    def _describe_exit(self, process: subprocess.Popen[bytes]) -> str:
+        """描述采集子进程的退出情况：退出码 + stderr 尾巴。"""
+        code = process.poll()
+        return f"gdigrab 采集进程已退出（退出码 {code}）：{self._stderr_tail()}"
+
+    def _stderr_tail(self, limit: int = 500) -> str:
+        """取 FFmpeg 的 stderr 尾部，用来定位启动失败的原因。"""
+        stderr = self._stderr
+        if stderr is None:
+            return ""
+        try:
+            stderr.seek(0, os.SEEK_END)
+            size = stderr.tell()
+            stderr.seek(max(0, size - limit))
+            data = stderr.read()
+        except (OSError, ValueError):
+            return ""
+        return data.decode("utf-8", "replace").strip()
 
 
-def select_backend(preferred: str | None = None) -> CaptureBackend:
-    """选择采集后端。preferred 为 None 时按 WGC → DXGI → GDI 降级。"""
+def select_backend(
+    preferred: str | None = None,
+    *,
+    monitor_index: int = 0,
+    offset_x: int = 0,
+    offset_y: int = 0,
+) -> CaptureBackend:
+    """选择采集后端。preferred 为 None 时按 WGC → DXGI → GDI 降级。
+
+    ``monitor_index`` 给 WGC/DXGI 用；``offset_x`` / ``offset_y`` 给 GDI 用，
+    用来指定在虚拟桌面里裁剪哪一块。
+    """
     if preferred is not None and preferred not in BACKEND_NAMES:
         raise ValueError(f"未知采集后端 {preferred!r}，可选：{BACKEND_NAMES}")
     order = (preferred,) if preferred is not None else BACKEND_NAMES
     for name in order:
-        backend = {"wgc": WgcBackend, "dxgi": DxgiBackend, "gdi": GdiBackend}[name]()
+        backend: CaptureBackend
+        if name == "gdi":
+            backend = GdiBackend(offset_x=offset_x, offset_y=offset_y)
+        else:
+            backend = {"wgc": WgcBackend, "dxgi": DxgiBackend}[name](
+                monitor_index=monitor_index
+            )
         try:
             backend.start()
         except Exception:  # noqa: BLE001 - 换下一个后端
             LOGGER.warning("采集后端 %s 不可用，尝试下一个", name, exc_info=True)
+            try:
+                backend.stop()
+            except Exception:  # noqa: BLE001 - 清理失败不影响换下一个
+                LOGGER.debug("清理失败的采集后端时出错", exc_info=True)
             continue
         LOGGER.info("使用采集后端 %s", name)
         return backend
@@ -3953,7 +4358,7 @@ def select_backend(preferred: str | None = None) -> CaptureBackend:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
-Expected: PASS（17 passed）
+Expected: PASS（23 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -3974,16 +4379,19 @@ git commit -m "feat(sender): 新增采集后端三级降级与编码器探测"
 **Interfaces:**
 - Consumes: `castbridge.sender.protocol.rtsp.RtspRequest`、`castbridge.sender.protocol.seal.SealedFrame`、`castbridge.sender.protocol.seal.Sealer`
 - Produces:
-  - `@dataclass class FakeTvSession`：`video_frames: list[bytes]`（解开的明文帧）、`audio_frames: list[bytes]`、`setup_order: list[str]`、`headers: dict[str, str]`、`announced: bool`、`recorded: bool`
+  - `@dataclass class FakeTvSession`：`video_frames: list[bytes]`（解开的明文帧）、`audio_frames: list[bytes]`、`setup_order: list[str]`、`setup_urls: list[str]`、`headers: dict[str, str]`、`announced: bool`、`recorded: bool`、`channel_conflicts: list[str]`
   - `class FakeAirPlayTv`：`__init__(host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32)`；属性 `port: int`、`session: FakeTvSession`；`async def start() -> None`；`async def stop() -> None`
   - `def first_interleaved_channel(transport: str) -> int | None`（从 Transport 头里取出 interleaved 的第一个通道号）
 
 **行为约定**：
 1. 接受一次 RTSP `ANNOUNCE` → 回 `200 OK`，记录请求头
-2. 接受 `SETUP`（URL 含 `audio` 记为音频流，否则视频流）→ 回 `200 OK`，头带 `Transport: RTP/AVP/TCP;unicast;interleaved=0-1`，并把顺序记入 `setup_order`
+2. 接受 `SETUP`（URL 含 `audio` 记为音频流，否则视频流）→ 回 `200 OK`，响应头**回显客户端给的 `Transport`**（客户端没给就用 `RTP/AVP/TCP;unicast;interleaved=0-1`），并把顺序记入 `setup_order`、把 URL 记入 `setup_urls`
 3. 接受 `RECORD` → 回 `200 OK`
-4. 收到 interleaved 帧（首字节 `0x24`）时，用 `sealer_key` 构造的 `Sealer` 解开，还原明文存入 `session.video_frames`
+4. 收到 interleaved 帧（首字节 `0x24`）时，用 `sealer_key` 构造的 `Sealer` 解开，还原明文**按通道分流**存入 `session.video_frames` 或 `session.audio_frames`
 5. 同一个连接上 RTSP 请求与 interleaved 数据混排，必须能正确分流
+6. 同一个通道被两个流抢（后一个 SETUP 用了已被占用的 interleaved 通道）时，**保留先到的绑定**，并把冲突记进 `session.channel_conflicts`，不能静默改写归属
+7. `Content-Length` 是非法值时按 0 处理，不能让连接协程被打死 —— 客户端还得能收到应答
+8. 客户端还连着时 `stop()` 也必须能返回：先断开所有连接，再关服务
 
 - [ ] **Step 1: 写失败测试**
 
@@ -4073,6 +4481,100 @@ def test_fake_tv_routes_audio_channel() -> None:
     session = asyncio.run(scenario())
     assert session.video_frames == [b"\x01"]
     assert session.audio_frames == [b"\x02"]
+
+
+def test_fake_tv_records_setup_urls() -> None:
+    """SETUP 的请求 URL 要记下来，用来核对请求行里带了端口。"""
+
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            client = RtspClient("127.0.0.1", tv.port)
+            await client.connect()
+            await client.announce({}, b"")
+            await client.setup(
+                "rtsp://127.0.0.1:1234/video",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+            )
+            await client.close()
+            return tv.session.setup_urls
+        finally:
+            await tv.stop()
+
+    assert asyncio.run(scenario()) == ["rtsp://127.0.0.1:1234/video"]
+
+
+def test_fake_tv_reports_channel_conflict() -> None:
+    """两个流抢同一个通道时不能静默改写归属，必须记下来。"""
+
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            client = RtspClient("127.0.0.1", tv.port)
+            await client.connect()
+            await client.announce({}, b"")
+            await client.setup(
+                "rtsp://127.0.0.1/video",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+            )
+            await client.setup(
+                "rtsp://127.0.0.1/audio",
+                {"Transport": "RTP/AVP/TCP;unicast;interleaved=0-1"},
+            )
+            sealer = Sealer(b"k" * 32)
+            await client.send_interleaved(0, sealer.seal_raw(b"\x01", 1))
+            await client.close()
+            return tv.session
+        finally:
+            await tv.stop()
+
+    session = asyncio.run(scenario())
+    assert session.channel_conflicts, "通道冲突没有被记下来"
+    # 先到的绑定要保留：通道 0 仍然是视频
+    assert session.video_frames == [b"\x01"]
+    assert session.audio_frames == []
+
+
+def test_fake_tv_survives_invalid_content_length() -> None:
+    """Content-Length 是非法值时不能把连接协程打死 —— 客户端还得能收到应答。"""
+
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", tv.port)
+            writer.write(
+                b"ANNOUNCE rtsp://127.0.0.1/live RTSP/1.0\r\n"
+                b"CSeq: 1\r\nContent-Length: abc\r\n\r\n"
+            )
+            await writer.drain()
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+            writer.close()
+            return head
+        finally:
+            await tv.stop()
+
+    head = asyncio.run(scenario())
+    assert head.startswith(b"RTSP/1.0 200 OK")
+
+
+def test_fake_tv_stop_closes_open_connections() -> None:
+    """客户端还连着时 stop() 也必须能返回，不能挂在 wait_closed() 上。"""
+
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        client = RtspClient("127.0.0.1", tv.port)
+        await client.connect()
+        await client.announce({}, b"")
+        try:
+            await asyncio.wait_for(tv.stop(), timeout=5)
+        finally:
+            await client.close()
+
+    asyncio.run(scenario())
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -4099,8 +4601,11 @@ import asyncio
 import struct
 from dataclasses import dataclass, field
 
-from castbridge.sender.protocol.rtsp import RtspRequest
+from castbridge.core.logging import get_logger
+from castbridge.sender.protocol.rtsp import RtspRequest, content_length
 from castbridge.sender.protocol.seal import SealedFrame, Sealer
+
+LOGGER = get_logger(__name__)
 
 INTERLEAVED = 0x24
 DEFAULT_TRANSPORT = "RTP/AVP/TCP;unicast;interleaved=0-1"
@@ -4124,9 +4629,11 @@ class FakeTvSession:
     video_frames: list[bytes] = field(default_factory=list)
     audio_frames: list[bytes] = field(default_factory=list)
     setup_order: list[str] = field(default_factory=list)
+    setup_urls: list[str] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
     announced: bool = False
     recorded: bool = False
+    channel_conflicts: list[str] = field(default_factory=list)
 
 
 class FakeAirPlayTv:
@@ -4135,22 +4642,32 @@ class FakeAirPlayTv:
     def __init__(
         self, host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32
     ) -> None:
+        """记录监听地址、端口与解密用的密钥。"""
         self.host = host
         self.port = port
         self.session = FakeTvSession()
         self._server: asyncio.AbstractServer | None = None
         self._sealer = Sealer(sealer_key)
-        self._tasks: list[asyncio.Task[None]] = []
+        self._writers: set[asyncio.StreamWriter] = set()
         self._channel_kind: dict[int, str] = {}
 
     async def start(self) -> None:
+        """启动服务，并记下实际监听的端口。"""
         self._server = await asyncio.start_server(self._handle, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
-        for task in self._tasks:
-            task.cancel()
-        self._tasks.clear()
+        """停止服务，并断开所有还连着的客户端。
+
+        Python 3.12 的 ``Server.wait_closed()`` 会等到所有连接断开为止，客户端不关
+        连接的话这里会永远挂着 —— 所以先把还连着的连接主动断掉。
+        """
+        for writer in list(self._writers):
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001 - 断开失败不影响收尾
+                LOGGER.debug("断开假电视的客户端连接时出错", exc_info=True)
+        self._writers.clear()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -4159,7 +4676,9 @@ class FakeAirPlayTv:
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        """处理一条客户端连接：RTSP 请求与 interleaved 数据混排。"""
         buffer = bytearray()
+        self._writers.add(writer)
         try:
             while True:
                 chunk = await reader.read(4096)
@@ -4195,15 +4714,18 @@ class FakeAirPlayTv:
                         if ":" in line:
                             key, _, value = line.partition(":")
                             headers[key.strip().lower()] = value.strip()
-                    length = int(headers.get("content-length", "0") or 0)
+                    # Content-Length 可能是非法的，要按 0 处理：int() 直接抛出去
+                    # 会把连接协程打死，那客户端就只拿到 EOF，再也收不到应答。
+                    length = content_length(head)
                     if len(buffer) < index + 4 + length:
                         break
                     body = bytes(buffer[index + 4 : index + 4 + length])
                     del buffer[: index + 4 + length]
                     await self._dispatch(RtspRequest(method, url, headers, body), writer)
-        except (asyncio.IncompleteReadError, ConnectionResetError):
+        except (ConnectionError, EOFError, OSError):
             pass
         finally:
+            self._writers.discard(writer)
             writer.close()
 
     def _on_interleaved(self, channel: int, payload: bytes) -> None:
@@ -4224,6 +4746,7 @@ class FakeAirPlayTv:
     async def _dispatch(
         self, request: RtspRequest, writer: asyncio.StreamWriter
     ) -> None:
+        """处理一条 RTSP 请求并回应答。"""
         cseq = request.headers.get("cseq", "1")
         if request.method == "ANNOUNCE":
             self.session.announced = True
@@ -4232,10 +4755,20 @@ class FakeAirPlayTv:
         elif request.method == "SETUP":
             kind = "audio" if "audio" in request.url.lower() else "video"
             self.session.setup_order.append(kind)
+            self.session.setup_urls.append(request.url)
             transport = request.headers.get("transport", "")
             channel = first_interleaved_channel(transport)
             if channel is not None:
-                self._channel_kind[channel] = kind
+                previous = self._channel_kind.get(channel)
+                if previous is not None and previous != kind:
+                    # 同一个通道被两个流抢：不能静默改写归属，否则帧会凭空跑到
+                    # 另一个列表里，而且没有任何症状能让人发现。保留先到的绑定，
+                    # 并把冲突记下来。
+                    conflict = f"通道 {channel} 同时被 {previous} 与 {kind} 使用"
+                    self.session.channel_conflicts.append(conflict)
+                    LOGGER.warning("假电视检测到通道冲突：%s", conflict)
+                else:
+                    self._channel_kind[channel] = kind
             await self._reply(
                 writer,
                 200,
@@ -4257,6 +4790,7 @@ class FakeAirPlayTv:
         cseq: str,
         extra: dict[str, str] | None = None,
     ) -> None:
+        """回一条 RTSP 应答，正文长度固定为 0。"""
         payload = f"RTSP/1.0 {status} {reason}\r\nCSeq: {cseq}\r\n".encode("utf-8")
         for key, value in (extra or {}).items():
             payload += f"{key}: {value}\r\n".encode("utf-8")
@@ -4268,7 +4802,7 @@ class FakeAirPlayTv:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_fake_tv.py -q`
-Expected: PASS（3 passed）
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -4364,6 +4898,29 @@ def test_session_counters_are_strictly_monotonic() -> None:
     assert len(set(counters)) == len(counters), "计数器不能复用"
     assert counters == sorted(counters), "计数器必须严格递增"
     assert counters[1] - counters[0] == 1
+
+
+def test_session_setup_url_carries_the_port() -> None:
+    """SETUP 的请求 URL 必须带端口 —— 省略端口等于默认 554，真机会拒绝。"""
+
+    async def scenario():
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            receiver = parse_txt_record("假电视", "127.0.0.1", tv.port, {"features": "1"})
+            session = MirrorSession(
+                receiver=receiver,
+                settings=Settings(fps=60, include_audio=False),
+                sealer=Sealer(b"k" * 32),
+            )
+            await session.setup()
+            await session.stop()
+            return tv.session.setup_urls, tv.port
+        finally:
+            await tv.stop()
+
+    urls, port = asyncio.run(scenario())
+    assert urls == [f"rtsp://127.0.0.1:{port}/video"]
 
 
 def test_probe_shape_follows_setup_order() -> None:
@@ -4482,6 +5039,7 @@ class MirrorSession:
         sealer: Sealer,
         client: RtspClient | None = None,
     ) -> None:
+        """记录接收端、配置与密封器；连接在 setup() 里建立。"""
         self.receiver = receiver
         self.settings = settings
         self.sealer = sealer
@@ -4514,7 +5072,7 @@ class MirrorSession:
             ),
         )
         await self.client.setup(
-            f"rtsp://{self.receiver.address}/video",
+            f"rtsp://{self.receiver.address}:{self.receiver.port}/video",
             {
                 "Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
                 "Content-Type": "video/mp4",
@@ -4522,7 +5080,7 @@ class MirrorSession:
         )
         if self.settings.include_audio:
             await self.client.setup(
-                f"rtsp://{self.receiver.address}/audio",
+                f"rtsp://{self.receiver.address}:{self.receiver.port}/audio",
                 {
                     "Transport": "RTP/AVP/TCP;unicast;interleaved=2-3",
                     "Content-Type": "audio/mpeg",
@@ -4590,7 +5148,7 @@ class MirrorSession:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/integration/test_end_to_end.py -q`
-Expected: PASS（4 passed）
+Expected: PASS（5 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -4741,6 +5299,7 @@ from castbridge.sender.media.frames import (
     KIND_CODEC,
     KIND_DATA,
     VIDEO_HEADER_SIZE,
+    VideoStream,
 )
 from castbridge.sender.protocol.h264 import parse_avcc
 from castbridge.sender.protocol.seal import Sealer
@@ -4804,9 +5363,11 @@ def test_fake_tv_decodes_the_frames_into_a_picture(tmp_path: Path) -> None:
             for packet in stream.feed(flv):
                 await session.send_frame(packet)
             await session.stop()
-            return tv.session.video_frames
         finally:
             await tv.stop()
+        # 必须在 tv.stop() 之后读：stop() 会等假电视的连接处理协程跑完，
+        # 那时帧才真的被解开收进 video_frames。
+        return tv.session.video_frames
 
     packets = asyncio.run(scenario())
     assert packets, "假电视一个视频包都没收到"
