@@ -73,6 +73,20 @@ def test_send_matches_bare_device_name(
     assert "不支持" in capsys.readouterr().out
 
 
+def test_send_matches_device_name_containing_dots(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """mDNS 实例名允许含点号 —— 照着 scan 输出敲裸名要能选到设备。"""
+    receiver = parse_txt_record(
+        "Apple TV.2._airplay._tcp.local.", "1.2.3.4", 7000, {"features": "0"}
+    )
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "Apple TV.2"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
 def test_doctor_runs_and_returns_zero(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
