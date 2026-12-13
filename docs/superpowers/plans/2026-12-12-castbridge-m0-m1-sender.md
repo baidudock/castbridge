@@ -3508,21 +3508,35 @@ from castbridge.sender.capture import (
 
 
 class _FakePipe:
-    """模拟一个可读的字节管道。"""
+    """模拟一个可读的字节管道。
 
-    def __init__(self, chunks: list[bytes] | None = None, blocking: bool = True) -> None:
-        """记下要依次吐出的数据，以及没有数据时是否阻塞。"""
+    ``read(size)`` 与真实管道一致：数据不够就**一直等**，直到凑满 ``size`` 字节
+    或管道关闭（EOF）。真实管道不会「读不到就返回短读」—— 用短读的假管道会把
+    「无超时阻塞读」这个缺陷完全藏起来。
+    """
+
+    def __init__(self, chunks: list[bytes] | None = None) -> None:
+        """记下要依次吐出的数据。"""
         self._chunks = list(chunks or [])
-        self._blocking = blocking
+        self._buffer = bytearray()
         self._closed = threading.Event()
+        self.chunks_served = 0
 
     def read(self, size: int) -> bytes:
-        """吐出下一块数据；没有数据时阻塞到管道关闭（非阻塞模式直接返回 EOF）。"""
-        if self._chunks:
-            return self._chunks.pop(0)
-        if self._blocking:
-            self._closed.wait(timeout=5)
-        return b""
+        """凑满 size 字节才返回；管道关闭且数据用完则返回 EOF。"""
+        while len(self._buffer) < size:
+            if self._chunks:
+                self._buffer += self._chunks.pop(0)
+                self.chunks_served += 1
+                continue
+            # 没有数据了：阻塞等待，直到管道关闭。
+            # 等满 10 秒还没关闭就当 EOF —— 让「无超时阻塞读」的回归表现为
+            # 「测试失败」，而不是「CI 永久挂起」。
+            self._closed.wait(timeout=10)
+            return b""
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
 
     def close(self) -> None:
         """关闭管道，唤醒阻塞中的读取。"""
@@ -3684,7 +3698,13 @@ def test_gdi_backend_grab_returns_none_without_frames(
     )
     backend.start()
     try:
-        assert backend.grab() is None
+        started = time.monotonic()
+        frame = backend.grab()
+        elapsed = time.monotonic() - started
+        assert frame is None
+        # 光断言「返回 None」不够：把 grab() 改回无超时的阻塞管道读，一样会返回
+        # None，只是晚了 10 秒。所以必须同时断言耗时上界。
+        assert elapsed < 0.2 + 0.5, f"grab() 阻塞了 {elapsed:.2f} 秒，没有按 read_timeout 返回"
     finally:
         backend.stop()
 
@@ -3714,16 +3734,86 @@ def test_gdi_backend_reads_frames_from_pipe(
         backend.stop()
 
 
-def test_gdi_backend_drops_oldest_frames_when_queue_is_full(
+def test_gdi_backend_passes_offsets_to_the_capture_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """队列满了要丢最旧的帧，不能把采集端堵死。"""
-    frame = b"\x07" * (8 * 8 * 4)
+    """GdiBackend 必须把裁剪偏移传进 FFmpeg 命令行，否则第二块显示器就丢了。"""
+    captured: dict[str, object] = {}
+
+    def fake_build(params, backend, ffmpeg="ffmpeg", offset_x=0, offset_y=0):
+        """记录传给命令构建器的偏移。"""
+        captured["backend"] = backend
+        captured["offset_x"] = offset_x
+        captured["offset_y"] = offset_y
+        return ["ffmpeg", "-f", "gdigrab", "-i", "desktop"]
 
     def fake_popen(command, stdout=None, stderr=None):
         return _FakePopen(
-            command, stdout=_FakePipe([frame] * 5), stderr=stderr, returncode=None
+            command,
+            stdout=_FakePipe([bytes(64 * 64 * 4)]),
+            stderr=stderr,
+            returncode=None,
         )
+
+    monkeypatch.setattr("castbridge.sender.encoder.build_capture_command", fake_build)
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=64, height=64, fps=1, offset_x=1920, offset_y=8, startup_timeout=0.5
+    )
+    backend.start()
+    try:
+        assert captured["backend"] == "gdi"
+        assert captured["offset_x"] == 1920
+        assert captured["offset_y"] == 8
+    finally:
+        backend.stop()
+
+
+def test_select_backend_passes_offsets_to_gdi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """select_backend 必须把偏移透传给 GdiBackend，否则整条链断了。"""
+    captured: dict[str, object] = {}
+
+    def fake_build(params, backend, ffmpeg="ffmpeg", offset_x=0, offset_y=0):
+        """记录传给命令构建器的偏移。"""
+        captured["offset_x"] = offset_x
+        captured["offset_y"] = offset_y
+        return ["ffmpeg", "-f", "gdigrab", "-i", "desktop"]
+
+    def fake_popen(command, stdout=None, stderr=None):
+        # select_backend 建的 GdiBackend 默认是 1920x1080，帧长要跟着对上
+        return _FakePopen(
+            command,
+            stdout=_FakePipe([bytes(1920 * 1080 * 4)]),
+            stderr=stderr,
+            returncode=None,
+        )
+
+    monkeypatch.setattr("castbridge.sender.encoder.build_capture_command", fake_build)
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = select_backend("gdi", offset_x=1920, offset_y=8)
+    try:
+        assert captured["offset_x"] == 1920
+        assert captured["offset_y"] == 8
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_drops_oldest_frames_when_queue_is_full(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """队列满了要丢**最旧**的帧 —— 留下来的必须是最新的那几帧。
+
+    只断言「队列里有 2 帧」是挡不住回归的：把丢弃策略改成丢最新，同样是 2 帧。
+    所以这里必须断言**留下来的帧的内容**。
+    """
+    size = 8 * 8 * 4
+    frames = [bytes([index + 1]) * size for index in range(5)]
+    pipe = _FakePipe(frames)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=pipe, stderr=stderr, returncode=None)
 
     monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
     backend = GdiBackend(
@@ -3731,10 +3821,17 @@ def test_gdi_backend_drops_oldest_frames_when_queue_is_full(
     )
     backend.start()
     try:
-        deadline = time.monotonic() + 2.0
-        while backend.pending_frames < 2 and time.monotonic() < deadline:
+        deadline = time.monotonic() + 3.0
+        while pipe.chunks_served < len(frames) and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert backend.pending_frames == 2
+        # 最后一帧的 push 落在读取线程里，等它落地
+        time.sleep(0.1)
+        first = backend.grab()
+        second = backend.grab()
+        assert first is not None and second is not None
+        # 丢最旧 → 留下 frames[3] 与 frames[4]；丢最新则会留下 frames[0] 与 frames[1]
+        assert first.pixels == frames[3]
+        assert second.pixels == frames[4]
     finally:
         backend.stop()
 ```
@@ -4365,7 +4462,7 @@ def select_backend(
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
-Expected: PASS（23 passed）
+Expected: PASS（25 passed）
 
 - [ ] **Step 5: 提交**
 
