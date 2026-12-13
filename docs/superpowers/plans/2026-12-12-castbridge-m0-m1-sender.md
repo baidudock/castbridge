@@ -1680,13 +1680,15 @@ def iter_nal_units(payload: bytes) -> list[bytes]:
     return units
 ```
 
-> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出）实测通过，覆盖三条色度路径：
+> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出）实测通过，覆盖四条色度路径：
 > - 4:2:0 Baseline（profile_idc=66，chroma_format_idc 缺省为 1）：320×240 → level=13、640×480 → 30、1280×720 → 31、1920×1080 → 40、3840×2160 → 51，宽高全对。
 > - 4:2:0 High（profile_idc=100，显式 chroma_format_idc=1）：1280×720 / 1920×1080 / 3840×2160 宽高全对。
 > - 4:4:4（profile_idc=244，显式 chroma_format_idc=3）：五个分辨率宽高全对。
 > - 4:2:2（profile_idc=122，显式 chroma_format_idc=2）：640×360 宽高全对。
 >
-> 两个坑都已经踩过并修掉：① **frame cropping 未扣除** —— 高度不是 16 的整数倍时（1080p、360p 等）必须按规范 7.4.2.1.1 扣除裁剪区域，否则 1080p 会被算成 1088；② **4:2:2 的裁剪单位与 4:2:0 不同** —— H.264 表 6-1 规定 4:2:0 是 (2,2)、4:2:2 是 (2,1)、4:4:4 是 (1,1)，把 4:2:2 一律当 4:2:0 会让 640×360 被算成 640×352。三条路径都有真实 SPS 的回归用例。
+> 仓库内固化了两条真实 SPS 的回归用例（4:4:4 与 4:2:2）；4:2:0 的两条路径由控制器在本机外部实测，CI 内无等价用例。
+>
+> 两个坑都已经踩过并修掉：① **frame cropping 未扣除** —— 高度不是 16 的整数倍时（1080p、360p 等）必须按规范 7.4.2.1.1 扣除裁剪区域，否则 1080p 会被算成 1088；② **4:2:2 的裁剪单位与 4:2:0 不同** —— H.264 表 6-1 规定 4:2:0 是 (2,2)、4:2:2 是 (2,1)、4:4:4 是 (1,1)，把 4:2:2 一律当 4:2:0 会让 640×360 被算成 640×352。
 >
 > 若换用别的 SPS 出现偏差，**以测试为准调整 `_parse_sps` 的位偏移**，不要修改测试里的期望值。
 
@@ -1730,34 +1732,39 @@ from castbridge.sender.protocol.seal import (
 )
 
 
-def test_derive_session_key_is_deterministic():
+def test_derive_session_key_is_deterministic() -> None:
+    """同样的输入必须派生出同样的 32 字节密钥。"""
     key_a = derive_session_key(b"secret", b"salt", b"info")
     key_b = derive_session_key(b"secret", b"salt", b"info")
     assert key_a == key_b
     assert len(key_a) == 32
 
 
-def test_derive_session_key_depends_on_all_inputs():
+def test_derive_session_key_depends_on_all_inputs() -> None:
+    """共享密钥、salt、info 任一变化都必须派生出不同的密钥。"""
     base = derive_session_key(b"secret", b"salt", b"info")
     assert derive_session_key(b"other", b"salt", b"info") != base
     assert derive_session_key(b"secret", b"other", b"info") != base
     assert derive_session_key(b"secret", b"salt", b"other") != base
 
 
-def test_seal_open_roundtrip():
+def test_seal_open_roundtrip() -> None:
+    """密封后应能原样解封。"""
     sealer = Sealer(b"k" * 32)
     sealed = sealer.seal(b"hello airplay", 1)
     assert sealer.open(sealed) == b"hello airplay"
 
 
-def test_sealed_frame_carries_counter():
+def test_sealed_frame_carries_counter() -> None:
+    """密封帧要带着计数器，且能原样序列化往返。"""
     sealer = Sealer(b"k" * 32)
     sealed = sealer.seal(b"data", 7)
     assert sealed.counter == 7
     assert SealedFrame.from_bytes(sealed.to_bytes()).counter == 7
 
 
-def test_open_rejects_tampered_ciphertext():
+def test_open_rejects_tampered_ciphertext() -> None:
+    """密文被篡改必须抛 InvalidTag。"""
     sealer = Sealer(b"k" * 32)
     sealed = sealer.seal(b"hello", 1)
     broken = SealedFrame(sealed.counter, b"X" + sealed.ciphertext[1:], sealed.tag)
@@ -1768,7 +1775,8 @@ def test_open_rejects_tampered_ciphertext():
     raise AssertionError("应当抛出 InvalidTag")
 
 
-def test_open_rejects_wrong_counter():
+def test_open_rejects_wrong_counter() -> None:
+    """计数器不对必须抛 InvalidTag。"""
     sealer = Sealer(b"k" * 32)
     sealed = sealer.seal(b"hello", 1)
     try:
@@ -1778,7 +1786,8 @@ def test_open_rejects_wrong_counter():
     raise AssertionError("应当抛出 InvalidTag")
 
 
-def test_seal_raw_is_prefixed_with_counter():
+def test_seal_raw_is_prefixed_with_counter() -> None:
+    """连续字节形式必须是 counter 开头。"""
     sealer = Sealer(b"k" * 32)
     raw = sealer.seal_raw(b"abc", 9)
     assert int.from_bytes(raw[:8], "big") == 9
@@ -1805,7 +1814,6 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 
-from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -1839,10 +1847,12 @@ class SealedFrame:
     tag: bytes
 
     def to_bytes(self) -> bytes:
+        """序列化为 counter||ciphertext||tag 的连续字节。"""
         return struct.pack(">Q", self.counter) + self.ciphertext + self.tag
 
     @staticmethod
-    def from_bytes(data: bytes) -> "SealedFrame":
+    def from_bytes(data: bytes) -> SealedFrame:
+        """从 counter||ciphertext||tag 的连续字节还原。"""
         if len(data) < 8 + TAG_LENGTH:
             raise ValueError("密封数据过短")
         counter = struct.unpack_from(">Q", data, 0)[0]
