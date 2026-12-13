@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 
@@ -55,59 +55,75 @@ class ConfigStore:
             data = json.loads(self.settings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return Settings()
-        known = {f for f in Settings.__dataclass_fields__}
+        if not isinstance(data, dict):
+            return Settings()
+        known = {f.name for f in fields(Settings)}
         return Settings(**{k: v for k, v in data.items() if k in known})
 
     def save(self, settings: Settings) -> None:
         """将用户设置写入 settings.json。"""
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.settings_path.write_text(
-            json.dumps(asdict(settings), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        self._write_json(self.settings_path, asdict(settings))
 
     def load_pairings(self) -> dict[str, Pairing]:
         """读取全部配对凭据；文件缺失或损坏时返回空字典。"""
+        pairings = self._read_pairings()
+        return {} if pairings is None else pairings
+
+    def save_pairing(self, pairing: Pairing) -> None:
+        """写入或更新一条配对凭据。
+
+        配对文件已存在但无法解析时抛出 :class:`ValueError`，避免用空集合
+        覆盖掉其它设备已经保存的凭据。
+        """
+        pairings = self._read_pairings()
+        if pairings is None:
+            raise ValueError(f"配对文件已损坏，拒绝覆盖：{self.pairings_path}")
+        pairings[pairing.device_id] = pairing
+        self._write_pairings(pairings)
+
+    def remove_pairing(self, device_id: str) -> None:
+        """删除指定设备的配对凭据；该设备不存在时不做任何事。"""
+        pairings = self._read_pairings()
+        if pairings is None:
+            raise ValueError(f"配对文件已损坏，拒绝覆盖：{self.pairings_path}")
+        if device_id in pairings:
+            del pairings[device_id]
+            self._write_pairings(pairings)
+
+    def _read_pairings(self) -> dict[str, Pairing] | None:
+        """读取已保存的配对；文件缺失返回空字典，损坏返回 ``None``。"""
         if not self.pairings_path.exists():
             return {}
         try:
             data = json.loads(self.pairings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return {}
+            return None
+        if not isinstance(data, dict):
+            return None
         out: dict[str, Pairing] = {}
         for device_id, item in data.items():
+            if not isinstance(item, dict):
+                continue
+            credentials = item.get("credentials", {})
             out[device_id] = Pairing(
                 device_id=device_id,
                 name=item.get("name", device_id),
                 address=item.get("address", ""),
-                credentials=item.get("credentials", {}),
+                credentials=credentials if isinstance(credentials, dict) else {},
             )
         return out
 
-    def save_pairing(self, pairing: Pairing) -> None:
-        """写入或更新一条配对凭据。"""
-        pairings = self.load_pairings()
-        pairings[pairing.device_id] = pairing
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.pairings_path.write_text(
-            json.dumps(
-                {k: asdict(v) for k, v in pairings.items()},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+    def _write_pairings(self, pairings: dict[str, Pairing]) -> None:
+        """把配对集合写回 pairings.json。"""
+        self._write_json(
+            self.pairings_path, {k: asdict(v) for k, v in pairings.items()}
         )
 
-    def remove_pairing(self, device_id: str) -> None:
-        """删除指定设备的配对凭据；该设备不存在时不做任何事。"""
-        pairings = self.load_pairings()
-        if device_id in pairings:
-            del pairings[device_id]
-            self.root.mkdir(parents=True, exist_ok=True)
-            self.pairings_path.write_text(
-                json.dumps(
-                    {k: asdict(v) for k, v in pairings.items()},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
+    def _write_json(self, path: Path, payload: object) -> None:
+        """把对象以 JSON 原子地写入指定路径：先写临时文件再整体替换。"""
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(path.name + ".tmp")
+        tmp_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        os.replace(tmp_path, path)
