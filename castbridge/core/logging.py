@@ -18,7 +18,7 @@ def setup_logging(level: str = "INFO", logfile: Path | None = None) -> None:
         root.removeHandler(handler)
         handler.close()
 
-    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    root.setLevel(logging.getLevelNamesMapping().get(level.upper(), logging.INFO))
     formatter = logging.Formatter(
         "%(asctime)s %(levelname)-7s %(name)s %(message)s", "%H:%M:%S"
     )
@@ -40,7 +40,7 @@ def setup_logging(level: str = "INFO", logfile: Path | None = None) -> None:
 
 def get_logger(name: str) -> logging.Logger:
     """取得带统一前缀的子日志器。"""
-    if name.startswith(LOGGER_NAME):
+    if name == LOGGER_NAME or name.startswith(LOGGER_NAME + "."):
         return logging.getLogger(name)
     return logging.getLogger(f"{LOGGER_NAME}.{name}")
 
@@ -49,6 +49,7 @@ class LatencyTracker:
     """按阶段累计时延样本，输出中位数与 p95。"""
 
     def __init__(self) -> None:
+        """创建一个空的时延统计器。"""
         self._samples: dict[str, list[float]] = {}
 
     def add(self, stage: str, ms: float) -> None:
