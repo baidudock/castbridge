@@ -56,24 +56,30 @@ class SealedFrame:
 
 
 class Sealer:
-    """按帧计数器密封与解封。"""
+    """按帧计数器密封与解封。
+
+    安全前置条件：同一把密钥下，计数器必须**严格单调递增**且不得回绕。
+    nonce 完全由计数器派生，同一计数器用两次会让两次密封产生完全相同的密文，
+    构成 two-time-pad 泄露。计数器由调用方（发送会话）负责保证。
+    """
 
     def __init__(self, key: bytes) -> None:
+        """用 32 字节会话密钥创建密封器。"""
         if len(key) != KEY_LENGTH:
             raise ValueError(f"密钥必须是 {KEY_LENGTH} 字节，收到 {len(key)}")
         self._aead = ChaCha20Poly1305(key)
 
     def seal(self, plaintext: bytes, counter: int) -> SealedFrame:
-        """用计数器派生的 nonce 密封明文，返回带计数器的密封帧。"""
+        """密封一帧；counter 在同一密钥下必须严格单调递增。"""
         sealed = self._aead.encrypt(_nonce(counter), plaintext, None)
         return SealedFrame(counter, sealed[:-TAG_LENGTH], sealed[-TAG_LENGTH:])
 
     def open(self, sealed: SealedFrame) -> bytes:
-        """按密封帧里的计数器重建 nonce 并解封，校验失败抛 InvalidTag。"""
+        """解封一帧；密文或计数器不匹配时抛 InvalidTag。"""
         return self._aead.decrypt(
             _nonce(sealed.counter), sealed.ciphertext + sealed.tag, None
         )
 
     def seal_raw(self, plaintext: bytes, counter: int) -> bytes:
-        """密封明文并输出 counter||ciphertext||tag 连续字节，供流式发送。"""
+        """密封并序列化成 counter||ciphertext||tag；counter 同样必须单调递增。"""
         return self.seal(plaintext, counter).to_bytes()
