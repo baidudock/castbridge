@@ -1,0 +1,91 @@
+import socket
+import struct
+
+from castbridge.sender.timing.ntp import (
+    NTP_EPOCH_OFFSET,
+    NtpResponder,
+    to_ntp_time,
+)
+
+
+def _request(transmit: int = 0) -> bytes:
+    """构造一条 NTP 客户端请求（48 字节）。"""
+    request = bytearray(b"\x1b" + b"\x00" * 47)
+    request[40:48] = struct.pack(">Q", transmit)
+    return bytes(request)
+
+
+def _free_udp_port() -> int:
+    """挑一个当前空闲的 UDP 端口。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def test_build_response_has_valid_header() -> None:
+    """响应头要是 LI=0 / VN=4 / Mode=4(server)。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request())
+    assert len(response) == 48
+    leap, version, mode = response[0] >> 6, (response[0] >> 3) & 0x07, response[0] & 0x07
+    assert leap == 0
+    assert version == 4
+    assert mode == 4  # server
+    assert response[1] == 1  # stratum 1
+
+
+def test_build_response_echoes_transmit_timestamp() -> None:
+    """客户端的发送时刻要原样抄进响应的源时间戳（第 24 字节起）。"""
+    responder = NtpResponder()
+    transmit = 0x12345678
+    response = responder.build_response(_request(transmit))
+    assert struct.unpack_from(">Q", response, 24)[0] == transmit
+
+
+def test_build_response_fills_server_timestamps() -> None:
+    """接收与发送时间戳都要落上本机时间。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request(), now=1.0)
+    expected = to_ntp_time(1.0)
+    assert struct.unpack_from(">Q", response, 32)[0] == expected
+    assert struct.unpack_from(">Q", response, 40)[0] == expected
+
+
+def test_build_response_rejects_short_request() -> None:
+    """过短的请求必须抛 ValueError。"""
+    responder = NtpResponder()
+    try:
+        responder.build_response(b"\x00" * 10)
+    except ValueError:
+        return
+    raise AssertionError("应当抛出 ValueError")
+
+
+def test_to_ntp_time_converts_epoch() -> None:
+    """Unix 秒要正确转成 NTP 纪元的秒。"""
+    assert to_ntp_time(0) == NTP_EPOCH_OFFSET
+    assert to_ntp_time(1) == NTP_EPOCH_OFFSET + 1
+
+
+def test_responder_counts_answers() -> None:
+    """每应答一次计数加一。"""
+    responder = NtpResponder()
+    responder.build_response(_request())
+    assert responder.answered == 1
+
+
+def test_responder_answers_over_udp() -> None:
+    """启动后要在 UDP 上真的回一条 NTP 响应。"""
+    port = _free_udp_port()
+    responder = NtpResponder(host="127.0.0.1", port=port, port_count=1)
+    responder.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(3.0)
+            client.sendto(_request(0x11223344), ("127.0.0.1", port))
+            data, _address = client.recvfrom(512)
+    finally:
+        responder.stop()
+    assert len(data) == 48
+    assert data[0] & 0x07 == 4  # Mode = 4 (server)
+    assert struct.unpack_from(">Q", data, 24)[0] == 0x11223344
