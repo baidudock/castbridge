@@ -62,9 +62,23 @@ def test_build_response_rejects_short_request() -> None:
 
 
 def test_to_ntp_time_converts_epoch() -> None:
-    """Unix 秒要正确转成 NTP 纪元的秒。"""
-    assert to_ntp_time(0) == NTP_EPOCH_OFFSET
-    assert to_ntp_time(1) == NTP_EPOCH_OFFSET + 1
+    """Unix 秒要正确转成 NTP 的 32.32 定点时间戳。"""
+    assert to_ntp_time(0) == NTP_EPOCH_OFFSET << 32
+    assert to_ntp_time(1) == (NTP_EPOCH_OFFSET + 1) << 32
+
+
+def test_to_ntp_time_keeps_fractional_seconds() -> None:
+    """小数秒必须保留 —— 只给整秒会把电视的帧调度量化到 1 秒粒度。"""
+    assert to_ntp_time(0.5) == (NTP_EPOCH_OFFSET << 32) + (1 << 31)
+    assert to_ntp_time(0.25) == (NTP_EPOCH_OFFSET << 32) + (1 << 30)
+
+
+def test_build_response_carries_fractional_seconds() -> None:
+    """响应里的服务端时间戳要真的带上小数秒。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request(), now=1.5)
+    value = struct.unpack_from(">Q", response, 40)[0]
+    assert value == ((NTP_EPOCH_OFFSET + 1) << 32) + (1 << 31)
 
 
 def test_responder_counts_answers() -> None:

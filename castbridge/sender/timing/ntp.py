@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import struct
 import threading
@@ -16,8 +17,14 @@ NTP_PACKET_SIZE = 48
 
 
 def to_ntp_time(epoch_seconds: float) -> int:
-    """Unix 秒转 NTP 秒（1900 纪元）。"""
-    return int(epoch_seconds) + NTP_EPOCH_OFFSET
+    """Unix 秒转 64 位 NTP 时间戳（高 32 位秒 + 低 32 位小数秒）。
+
+    小数秒不能省 —— 电视用 NTP 时间安排每一帧的显示时刻，只给整秒会把帧量化到
+    1 秒的粒度，延迟直接失控（UxPlay 的 ntp 实现同样做 32.32 定点）。
+    """
+    seconds = math.floor(epoch_seconds)
+    fraction = int((epoch_seconds - seconds) * (1 << 32))
+    return ((seconds + NTP_EPOCH_OFFSET) << 32) | fraction
 
 
 class NtpResponder:
@@ -78,7 +85,7 @@ class NtpResponder:
                 break
 
     def start(self) -> None:
-        """在端口区间上启动应答线程。"""
+        """在端口区间上启动应答线程；一个端口都绑不上时抛 RuntimeError。"""
         if self._running:
             return
         self._running = True
@@ -96,6 +103,10 @@ class NtpResponder:
             )
             thread.start()
             self._threads.append(thread)
+        if not self._sockets:
+            # 一个都没绑上却报告「启动成功」会让电视永远问不到时间
+            self._running = False
+            raise RuntimeError(f"NTP 端口 {self.port}-{self.port + self.port_count - 1} 都被占用了")
 
     def stop(self) -> None:
         """停止应答并释放端口。"""
