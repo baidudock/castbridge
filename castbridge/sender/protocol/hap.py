@@ -116,12 +116,17 @@ def decode_tlv8(payload: bytes) -> dict:
 
 
 def describe_error(payload: bytes) -> str | None:
-    """若负载里带错误码，返回可读的错误文本；否则返回 None。"""
-    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue, read_tlv
+    """若负载里带错误码，返回可读的错误文本；否则返回 None。
+
+    走的是本模块自己的 ``decode_tlv8``（而不是 pyatv 不校验结构的 ``read_tlv``），
+    否则一份损坏的负载会被截短后翻译成一个看起来合法的错误码，与
+    ``decode_tlv8`` 对同一份负载的结论矛盾。
+    """
+    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
 
     try:
-        decoded = read_tlv(payload)
-    except Exception:  # noqa: BLE001 - 非法负载不算错误码
+        decoded = decode_tlv8(payload)
+    except PairingError:
         return None
     raw = decoded.get(TlvValue.Error)
     if raw is None:

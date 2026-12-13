@@ -92,6 +92,11 @@ def test_describe_error_returns_none_for_normal_payload() -> None:
     assert describe_error(payload) is None
 
 
+def test_describe_error_returns_none_for_corrupt_payload() -> None:
+    """损坏的负载不能凭空造出错误码，必须与 decode_tlv8 的结论一致。"""
+    assert describe_error(b"\x07\x05\x01") is None
+
+
 def test_http_transport_posts_payload() -> None:
     """HTTP 传输层应把负载 POST 到指定路径。"""
     received: dict[str, bytes] = {}
