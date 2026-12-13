@@ -1,6 +1,8 @@
 import socket
 import struct
 
+import pytest
+
 from castbridge.sender.timing.ntp import (
     NTP_EPOCH_OFFSET,
     NtpResponder,
@@ -103,3 +105,19 @@ def test_responder_answers_over_udp() -> None:
     assert len(data) == 48
     assert data[0] & 0x07 == 4  # Mode = 4 (server)
     assert struct.unpack_from(">Q", data, 24)[0] == 0x11223344
+
+
+def test_responder_start_raises_when_ports_are_taken() -> None:
+    """端口全被占用时 start() 必须抛 RuntimeError，不能静默吞掉绑定失败。
+
+    少了这条用例，把 start() 里那段抛错的代码删掉，测试仍然会全绿。
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+        blocker.bind(("127.0.0.1", 0))
+        port = int(blocker.getsockname()[1])
+        responder = NtpResponder(host="127.0.0.1", port=port, port_count=1)
+        with pytest.raises(RuntimeError):
+            responder.start()
+        # 绑定失败后不能自称在运行，也不能虚报应答计数
+        assert responder._running is False
+        assert responder.answered == 0
