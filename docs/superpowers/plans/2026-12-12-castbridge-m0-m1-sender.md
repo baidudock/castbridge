@@ -2580,29 +2580,37 @@ git commit -m "feat(sender): 新增最小 bplist00 写入器"
   - `class RtspClient`：`__init__(address: str, port: int = 7000, timeout: float = 5.0)`；`async def connect() -> None`；`async def request(req: RtspRequest) -> RtspResponse`；`async def announce(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def setup(url: str, headers: dict[str, str]) -> RtspResponse`；`async def record(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def flush(headers: dict[str, str]) -> RtspResponse`；`async def send_interleaved(channel: int, payload: bytes) -> None`；`async def close() -> None`
   - `build_request_line(method: str, url: str, cseq: int) -> bytes`
   - `parse_response(raw: bytes) -> RtspResponse`
+  - `content_length(head: bytes) -> int`（从**响应头**取 Content-Length，缺失或非法时返回 0）
 
 - [ ] **Step 1: 写失败测试**
 
 `tests/unit/test_rtsp.py`：
 
 ```python
+from __future__ import annotations
+
 import asyncio
+
+import pytest
 
 from castbridge.sender.protocol.rtsp import (
     RtspClient,
     RtspRequest,
     build_request_line,
+    content_length,
     parse_response,
 )
 
 
-def test_build_request_line():
+def test_build_request_line() -> None:
+    """请求行块要以方法、URL、版本开头并以 CRLF 结尾。"""
     line = build_request_line("ANNOUNCE", "rtsp://1.2.3.4/live", 1)
     assert line.startswith(b"ANNOUNCE rtsp://1.2.3.4/live RTSP/1.0\r\n")
     assert line.endswith(b"\r\n")
 
 
-def test_parse_response_reads_status_and_headers():
+def test_parse_response_reads_status_and_headers() -> None:
+    """状态行、响应头与正文都要能解析出来。"""
     raw = (
         b"RTSP/1.0 200 OK\r\n"
         b"CSeq: 1\r\n"
@@ -2618,24 +2626,33 @@ def test_parse_response_reads_status_and_headers():
     assert response.ok is True
 
 
-def test_parse_response_handles_error_status():
+def test_parse_response_handles_error_status() -> None:
+    """4xx 状态码要能解析出来，且 ok 为 False。"""
     raw = b"RTSP/1.0 454 Session Not Found\r\nCSeq: 3\r\n\r\n"
     response = parse_response(raw)
     assert response.status == 454
     assert response.ok is False
 
 
-def test_client_sends_request_over_tcp(monkeypatch):
+def test_content_length_reads_response_header() -> None:
+    """Content-Length 从响应头里读；缺失或非法时按 0 处理。"""
+    assert content_length(b"RTSP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n") == 4
+    assert content_length(b"RTSP/1.0 200 OK\r\n\r\n") == 0
+    assert content_length(b"RTSP/1.0 200 OK\r\nContent-Length: x\r\n\r\n") == 0
+
+
+def test_client_sends_request_over_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    """客户端要把请求和 interleaved 帧写到连接上，且 CSeq 只出现一次。"""
     sent: dict[str, bytes] = {}
 
     class FakeStream:
-        async def read(self, count: int) -> bytes:
-            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n"
-
         async def readuntil(self, separator: bytes) -> bytes:
             return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
 
-        async def write(self, data: bytes) -> None:
+        async def readexactly(self, count: int) -> bytes:
+            return b"abcd"
+
+        def write(self, data: bytes) -> None:
             sent["data"] = sent.get("data", b"") + data
 
         async def drain(self) -> None:
@@ -2647,12 +2664,12 @@ def test_client_sends_request_over_tcp(monkeypatch):
         async def wait_closed(self) -> None:
             return None
 
-    async def fake_open(host: str, port: int, **kwargs):
-        return FakeStream()
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeStream, FakeStream]:
+        return FakeStream(), FakeStream()
 
     monkeypatch.setattr("asyncio.open_connection", fake_open)
 
-    async def scenario():
+    async def scenario() -> RtspResponse:
         client = RtspClient("1.2.3.4")
         await client.connect()
         response = await client.request(
@@ -2666,6 +2683,49 @@ def test_client_sends_request_over_tcp(monkeypatch):
     assert response.status == 200
     assert b"ANNOUNCE" in sent["data"]
     assert b"$\x00\x00\x02\xaa\xbb" in sent["data"]
+    assert sent["data"].count(b"CSeq:") == 1
+
+
+def test_client_reads_response_body_by_response_content_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """响应正文长度必须看响应自己的 Content-Length，而不是请求的。"""
+
+    class FakeReader:
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n"
+
+        async def readexactly(self, count: int) -> bytes:
+            assert count == 4
+            return b"abcd"
+
+    class FakeWriter:
+        def write(self, data: bytes) -> None:
+            return None
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeReader, FakeWriter]:
+        return FakeReader(), FakeWriter()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario() -> RtspResponse:
+        client = RtspClient("1.2.3.4")
+        await client.connect()
+        return await client.request(
+            RtspRequest("ANNOUNCE", "rtsp://1.2.3.4/live", {"CSeq": "1"}, b"")
+        )
+
+    response = asyncio.run(scenario())
+    assert response.body == b"abcd"
 ```
 
 > 测试用 `asyncio.run` 而不是 `pytest-asyncio`，避免引入新依赖。
@@ -2706,6 +2766,7 @@ class RtspResponse:
 
     @property
     def ok(self) -> bool:
+        """状态码落在 2xx 区间时为 True。"""
         return 200 <= self.status < 300
 
 
@@ -2720,7 +2781,7 @@ class RtspRequest:
 
 
 def build_request_line(method: str, url: str, cseq: int) -> bytes:
-    """构造 RTSP 请求行（含结尾 CRLF）。"""
+    """构造 RTSP 请求行块：请求行 + 强制的 CSeq 头 + 结尾 CRLF。"""
     return f"{method} {url} {RTSP_VERSION}\r\nCSeq: {cseq}\r\n".encode("utf-8")
 
 
@@ -2744,10 +2805,23 @@ def parse_response(raw: bytes) -> RtspResponse:
     return RtspResponse(status=status, reason=reason, headers=headers, body=body)
 
 
+def content_length(head: bytes) -> int:
+    """从**响应头**里取 Content-Length；缺失或非法时按 0 处理。"""
+    for line in head.decode("utf-8", "replace").split("\r\n")[1:]:
+        key, sep, value = line.partition(":")
+        if sep and key.strip().lower() == "content-length":
+            try:
+                return max(0, int(value.strip()))
+            except ValueError:
+                return 0
+    return 0
+
+
 class RtspClient:
     """一条 RTSP/TCP 连接上的会话。"""
 
     def __init__(self, address: str, port: int = 7000, timeout: float = 5.0) -> None:
+        """记录对端地址、端口与超时；连接在 connect() 里建立。"""
         self.address = address
         self.port = port
         self.timeout = timeout
@@ -2756,34 +2830,41 @@ class RtspClient:
         self._cseq = 0
 
     def _next_cseq(self) -> int:
+        """返回下一个自增的 CSeq。"""
         self._cseq += 1
         return self._cseq
 
     async def connect(self) -> None:
+        """建立到对端的 TCP 连接。"""
         self._reader, self._writer = await asyncio.wait_for(
             asyncio.open_connection(self.address, self.port), timeout=self.timeout
         )
 
     async def request(self, req: RtspRequest) -> RtspResponse:
+        """发送一条 RTSP 请求并解析响应。"""
         if self._writer is None or self._reader is None:
             raise RuntimeError("尚未连接")
         headers = dict(req.headers)
-        headers.setdefault("CSeq", str(self._next_cseq()))
+        cseq = int(headers["CSeq"]) if "CSeq" in headers else self._next_cseq()
+        headers["CSeq"] = str(cseq)
         headers.setdefault("User-Agent", "AirPlay/550.10")
         headers["Content-Length"] = str(len(req.body))
 
-        payload = build_request_line(req.method, req.url, int(headers["CSeq"]))
+        payload = build_request_line(req.method, req.url, cseq)
         for key, value in headers.items():
+            if key.lower() == "cseq":
+                continue  # CSeq 已由请求行块写过一次，不能重复
             payload += f"{key}: {value}\r\n".encode("utf-8")
         payload += b"\r\n" + req.body
 
         self._writer.write(payload)
         await self._writer.drain()
 
-        length = int(headers.get("Content-Length", "0"))
         head = await asyncio.wait_for(
             self._reader.readuntil(b"\r\n\r\n"), timeout=self.timeout
         )
+        # 响应正文长度看**响应**的 Content-Length，而不是请求的
+        length = content_length(head)
         body = b""
         if length:
             body = await asyncio.wait_for(
@@ -2794,19 +2875,23 @@ class RtspClient:
         return response
 
     async def announce(self, headers: dict[str, str], body: bytes) -> RtspResponse:
+        """发送 ANNOUNCE 请求。"""
         return await self.request(
             RtspRequest("ANNOUNCE", f"rtsp://{self.address}/live", headers, body)
         )
 
     async def setup(self, url: str, headers: dict[str, str]) -> RtspResponse:
+        """发送 SETUP 请求。"""
         return await self.request(RtspRequest("SETUP", url, headers, b""))
 
     async def record(self, headers: dict[str, str], body: bytes) -> RtspResponse:
+        """发送 RECORD 请求。"""
         return await self.request(
             RtspRequest("RECORD", f"rtsp://{self.address}/live", headers, body)
         )
 
     async def flush(self, headers: dict[str, str]) -> RtspResponse:
+        """发送 FLUSH 请求。"""
         return await self.request(
             RtspRequest("FLUSH", f"rtsp://{self.address}/live", headers, b"")
         )
@@ -2822,6 +2907,7 @@ class RtspClient:
         await self._writer.drain()
 
     async def close(self) -> None:
+        """关闭连接并释放读写端。"""
         if self._writer is not None:
             self._writer.close()
             try:
@@ -2835,7 +2921,7 @@ class RtspClient:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_rtsp.py -q`
-Expected: PASS（4 passed）
+Expected: PASS（6 passed）
 
 - [ ] **Step 5: 提交**
 
