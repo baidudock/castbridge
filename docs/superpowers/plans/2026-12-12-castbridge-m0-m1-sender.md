@@ -2287,12 +2287,15 @@ git commit -m "feat(sender): 新增配对凭据、TLV8 编解码与传输层"
 | 数据 | `0x40｜长度`（长度<15）或 `0x4F` + 宽度字节 + 长度字段 |
 | ASCII 串 | `0x50｜长度`（长度<15）或 `0x5F` + 宽度字节 + 长度字段 |
 | 非 ASCII 串 | 同上但用 `0x60`（UTF-16BE），长度按码元计 |
-| 数组 / 字典 | `0xA0｜数量` / `0xD0｜数量`，数量≥15 用 `0x?F` + 宽度字节 + 长度字段；随后是**裸索引字节**（无标记字节） |
-| 引用宽度 | 1 字节（对象数<256）或 2 字节 |
+| 数组 / 字典 | `0xA0｜数量` / `0xD0｜数量`，数量≥15 用 `0x?F` + 长度整数标记 + 长度字段；随后是**裸索引字节**（无标记字节） |
+| 引用宽度 | 由**对象数量**决定：<256 → 1 字节，<65536 → 2 字节，<2³² → 4 字节 |
+| 偏移表宽度 | 由**最大偏移值**决定（等价于 plistlib 的 `offset_table_offset`）：<256 → 1 字节，<65536 → 2 字节，<2³² → 4 字节 |
 | 文件尾 | 固定 32 字节：`6 字节填充` + `offset_size` + `ref_size` + `num_objects(8)` + `top_object(8)` + `offset_table_offset(8)` |
 | 偏移量 | **含 8 字节文件头的绝对偏移** |
 
-长度 ≥15 时的「宽度字节」低 2 位表示长度字段占几字节（0→1字节、1→2字节、2→4字节、3→8字节）。
+长度 ≥15 时用「长度整数标记 + 长度字段」表示长度：标记 `0x10`/`0x11`/`0x12`/`0x13` 表示后面跟 1/2/4/8 字节无符号整数（与标准库 plistlib 逐字节一致）。这些标记的低 2 位同时满足 bplist v0 的「宽度字节」规则（0→1字节、1→2字节、2→4字节、3→8字节），所以 Apple 的 CFBinaryPlist 解析器与 CPython plistlib 都能读。
+
+**偏移表宽度与对象数量无关**：40 个短键的对象表也可能超过 256 字节，若按对象数算宽度会把偏移截断成 1 字节并抛 `OverflowError`。宽度必须由最大偏移值决定。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -2304,42 +2307,56 @@ import plistlib
 from castbridge.sender.protocol.plist import dumps, loads
 
 
-def test_roundtrip_string():
+def test_roundtrip_string() -> None:
+    """最简单的字典也要能往返。"""
     data = dumps({"model": "TCL"})
     assert data.startswith(b"bplist00")
     assert loads(data) == {"model": "TCL"}
 
 
-def test_roundtrip_nested():
+def test_roundtrip_nested() -> None:
+    """嵌套的字典与数组要能往返。"""
     payload = {"a": 1, "b": [1, 2, 3], "c": {"d": True}}
     assert loads(dumps(payload)) == payload
 
 
-def test_roundtrip_bytes():
+def test_roundtrip_bytes() -> None:
+    """二进制数据要能往返。"""
     payload = {"raw": b"\x01\x02\x03"}
     assert loads(dumps(payload)) == payload
 
 
-def test_roundtrip_negative_int():
+def test_roundtrip_negative_int() -> None:
+    """负整数要能往返（编码成 8 字节有符号整数）。"""
     assert loads(dumps({"neg": -3})) == {"neg": -3}
 
 
-def test_roundtrip_long_string():
+def test_roundtrip_long_string() -> None:
+    """长度 ≥15 的字符串要能往返（走扩展长度编码）。"""
     payload = {"x-apple-session-id": "A" * 40}
     assert loads(dumps(payload)) == payload
 
 
-def test_roundtrip_non_ascii():
+def test_roundtrip_non_ascii() -> None:
+    """非 ASCII 字符串要能往返（编码成 UTF-16BE）。"""
     payload = {"名称": "客厅电视"}
     assert loads(dumps(payload)) == payload
 
 
-def test_roundtrip_many_objects():
+def test_roundtrip_many_objects() -> None:
+    """对象数超过 255 之前就要能用（偏移表宽度按最大偏移算）。"""
     payload = {f"k{index}": index for index in range(40)}
     assert loads(dumps(payload)) == payload
 
 
-def test_loads_rejects_garbage():
+def test_roundtrip_more_than_255_objects() -> None:
+    """对象数超过 255 时引用宽度要切换到 2 字节。"""
+    payload = {f"k{index}": index for index in range(300)}
+    assert loads(dumps(payload)) == payload
+
+
+def test_loads_rejects_garbage() -> None:
+    """非法负载必须抛 ValueError。"""
     try:
         loads(b"not a plist at all")
     except ValueError:
@@ -2347,9 +2364,25 @@ def test_loads_rejects_garbage():
     raise AssertionError("应当抛出 ValueError")
 
 
-def test_dumps_is_parseable_by_plistlib():
+def test_dumps_is_parseable_by_plistlib() -> None:
+    """标准库要能解析我们写出的数据。"""
     payload = {"x-apple-session-id": "1234-5678"}
     assert plistlib.loads(dumps(payload)) == payload
+
+
+def test_dumps_matches_plistlib_byte_for_byte() -> None:
+    """我们的输出要与标准库 plistlib 逐字节一致（保证 Apple 解析器兼容）。"""
+    payloads = [
+        {"model": "TCL"},
+        {"a": 1, "b": [1, 2, 3], "c": {"d": True}},
+        {"x-apple-session-id": "1234-5678"},
+        {"x-apple-session-id": "A" * 40},
+        {"名称": "客厅电视"},
+        {f"k{index}": index for index in range(40)},
+    ]
+    for payload in payloads:
+        expected = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY, sort_keys=False)
+        assert dumps(payload) == expected, payload
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2368,7 +2401,7 @@ Python 标准库的 plistlib 只能读二进制 plist，不能写。AirPlay 的 
 二进制 plist，所以这里手写一个只覆盖我们用得到的类型：dict / list / str / int /
 float / bool / bytes。
 
-格式细节见设计文档的表格；这套实现已经用 plistlib 作为准绳验证过 11 组用例。
+格式细节见设计文档的表格；这套实现已经用 plistlib 作为准绳逐字节比对过 11 组用例。
 """
 
 from __future__ import annotations
@@ -2376,17 +2409,35 @@ from __future__ import annotations
 import plistlib
 import struct
 
-_WIDTH_FORMATS = ((0, ">B"), (1, ">H"), (2, ">I"), (3, ">Q"))
+# 长度字段的整数标记：0x10/0x11/0x12/0x13 表示后面跟 1/2/4/8 字节无符号整数。
+# 与标准库 plistlib 逐字节一致；标记的低 2 位同时满足 bplist v0 的宽度字节规则。
+_SIZE_INT_MARKERS = (
+    (0x10, ">B", 1 << 8),
+    (0x11, ">H", 1 << 16),
+    (0x12, ">I", 1 << 32),
+    (0x13, ">Q", 1 << 64),
+)
 
 
 def _size_bytes(base: int, length: int) -> bytes:
-    """长度 < 15 时长度在标记低 4 位；否则 0xF + 宽度字节 + 长度字段。"""
+    """长度 < 15 时长度在标记低 4 位；否则 0xF + 长度整数标记 + 长度字段。"""
     if length < 15:
         return bytes([base | length])
-    for width, fmt in _WIDTH_FORMATS:
-        if length < (1 << (8 << width)):
-            return bytes([base | 0x0F, width]) + struct.pack(fmt, length)
+    for marker, fmt, limit in _SIZE_INT_MARKERS:
+        if length < limit:
+            return bytes([base | 0x0F, marker]) + struct.pack(fmt, length)
     raise ValueError("长度过大，无法编码")
+
+
+def _count_to_size(count: int) -> int:
+    """按数值大小返回字段宽度（字节数），规则与标准库 plistlib 一致。"""
+    if count < 1 << 8:
+        return 1
+    if count < 1 << 16:
+        return 2
+    if count < 1 << 32:
+        return 4
+    raise OverflowError("数值过大，无法编码")
 
 
 def _encode_scalar(item: object) -> bytes:
@@ -2440,7 +2491,7 @@ def dumps(obj: object) -> bytes:
     register(obj)
     register_all(obj)
 
-    ref_size = 1 if len(flat) < 256 else 2
+    ref_size = _count_to_size(len(flat))
 
     bodies: list[bytes] = []
     for item in flat:
@@ -2477,7 +2528,9 @@ def dumps(obj: object) -> bytes:
             out += body
 
     table = bytearray()
-    offset_size = 1 if len(flat) < 256 else 2
+    # 偏移表宽度由**最大偏移值**决定，而不是对象数量：40 个短键的对象表
+    # 也可能超过 256 字节，按对象数算会截断成 1 字节并抛 OverflowError。
+    offset_size = _count_to_size(8 + len(out))
     for offset in offsets:
         table += offset.to_bytes(offset_size, "big")
 
@@ -2502,7 +2555,7 @@ def loads(data: bytes) -> object:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_plist.py -q`
-Expected: PASS（9 passed）
+Expected: PASS（11 passed）
 
 - [ ] **Step 5: 提交**
 
