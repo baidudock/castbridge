@@ -135,14 +135,14 @@ dependencies = [
     "zeroconf>=0.154.0",
     "pyatv>=0.18.0",
     "cryptography>=51.0.0",
-    "windows-capture>=2.0.1",
-    "dxcam>=0.3.0",
     "av>=19.0.0",
     "sounddevice>=0.5.6",
     "numpy>=2.5.0",
 ]
 
 [project.optional-dependencies]
+# 仅 Windows 可用：WGC 与 DXGI 采集后端依赖
+windows = ["windows-capture>=2.0.1", "dxcam>=0.3.0"]
 dev = ["pytest>=9.2.0", "pytest-timeout>=2.4.0", "pyinstaller>=6.22.0"]
 
 [project.scripts]
@@ -175,7 +175,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install -e ".[dev]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
+      - run: python -m pip install -e ".[dev,windows]" --index-url https://pypi.tuna.tsinghua.edu.cn/simple
       - run: python -m pytest -q
   ubuntu:
     runs-on: ubuntu-latest
@@ -1490,97 +1490,133 @@ git commit -m "feat(sender): 新增会话密钥派生与 ChaCha20-Poly1305 密�
 
 ---
 
-### Task 8: HAP 配对与 pair-verify
+### Task 8: 配对凭据、TLV8 编解码与传输层
 
 **Files:**
 - Create: `castbridge/sender/protocol/hap.py`
 - Create: `tests/unit/test_hap.py`
 
 **Interfaces:**
-- Consumes: `castbridge.core.config.ConfigStore`、`castbridge.core.logging.get_logger`
+- Consumes: `castbridge.core.logging.get_logger`
 - Produces:
   - `@dataclass(frozen=True) class PairingCredentials`：`device_id: str`、`name: str`、`ltpk: bytes`、`ltsk: bytes`、`atv_id: bytes`、`client_id: bytes`；方法 `to_dict() -> dict[str, str]`、`from_dict(data: dict[str, str]) -> PairingCredentials`
-  - `class HapTransport(Protocol)`：`async def post(self, path: str, payload: bytes) -> bytes`
+  - `class PairingError(RuntimeError)`
+  - `def encode_tlv8(data: dict) -> bytes`（TLV8 编码，底层用 pyatv 的 `hap_tlv8.write_tlv`）
+  - `def decode_tlv8(payload: bytes) -> dict`（TLV8 解码；负载非法时抛 `PairingError`）
+  - `def describe_error(payload: bytes) -> str | None`（从错误 TLV 里取出可读错误文本；不是错误则返回 `None`）
+  - `class HapTransport(Protocol)`：`async def post(path: str, payload: bytes) -> bytes`
   - `class HttpHapTransport`：`__init__(address: str, port: int, timeout: float = 10.0)`，实现 `post`
-  - `async def pair_setup(transport: HapTransport, pin: str, name: str) -> PairingCredentials`
-  - `async def pair_verify(transport: HapTransport, credentials: PairingCredentials) -> bytes`（返回 pair-verify 共享密钥）
-  - `def derive_session_key_from_shared(shared_secret: bytes, session_id: bytes) -> bytes`（委托给 `seal.derive_session_key`）
 
-**实现要点**：HAP 的 SRP 与 TLV8 编解码全部复用 MIT 的 pyatv（`pyatv.auth.hap_srp.SRPAuthHandler`、`pyatv.auth.hap_tlv8.write_tlv/read_tlv`），我们只负责 HTTP 传输、TLV8 组装与凭据持久化，不自研 SRP。
+**范围说明（重要）**：本任务只交付**配对所需的基础件**——凭据模型、TLV8 编解码、错误翻译与 HTTP 传输层。完整的 HAP 握手（`pair-setup` 的 M1–M4 与 `pair-verify`）依赖真实电视才能验证，**放到 M2 完成**。M1 的端到端测试走假电视桩，假电视不校验配对，因此不受影响。本任务不得出现返回空值或 `NotImplementedError` 的占位函数。
 
 - [ ] **Step 1: 写失败测试**
 
 `tests/unit/test_hap.py`：
 
 ```python
-import pytest
+import asyncio
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from castbridge.sender.protocol.hap import (
+    HttpHapTransport,
     PairingCredentials,
     PairingError,
-    pair_setup,
-    pair_verify,
+    decode_tlv8,
+    describe_error,
+    encode_tlv8,
 )
 
 
-class ScriptedTransport:
-    """按顺序返回预设响应的假传输层。"""
-
-    def __init__(self, responses: list[bytes]) -> None:
-        self.responses = list(responses)
-        self.requests: list[tuple[str, bytes]] = []
-
-    async def post(self, path: str, payload: bytes) -> bytes:
-        self.requests.append((path, payload))
-        if not self.responses:
-            raise AssertionError("脚本传输层没有更多响应")
-        return self.responses.pop(0)
+def _credentials() -> PairingCredentials:
+    return PairingCredentials(
+        device_id="AA:BB:CC:DD:EE:FF",
+        name="客厅电视",
+        ltpk=b"\x01" * 32,
+        ltsk=b"\x02" * 32,
+        atv_id=b"\x03" * 32,
+        client_id=b"\x04" * 32,
+    )
 
 
 def test_credentials_roundtrip_through_dict():
-    creds = PairingCredentials(
-        device_id="AA:BB",
-        name="客厅电视",
-        ltpk=b"\x01" * 32,
-        ltsk=b"\x02" * 32,
-        atv_id=b"\x03" * 32,
-        client_id=b"\x04" * 32,
-    )
-    restored = PairingCredentials.from_dict(creds.to_dict())
-    assert restored == creds
+    restored = PairingCredentials.from_dict(_credentials().to_dict())
+    assert restored == _credentials()
 
 
 def test_credentials_dict_is_json_safe():
-    creds = PairingCredentials(
-        device_id="AA:BB",
-        name="客厅电视",
-        ltpk=b"\x01" * 32,
-        ltsk=b"\x02" * 32,
-        atv_id=b"\x03" * 32,
-        client_id=b"\x04" * 32,
-    )
-    data = creds.to_dict()
+    data = _credentials().to_dict()
     assert all(isinstance(value, str) for value in data.values())
-    import json
-
-    json.dumps(data)
+    assert json.loads(json.dumps(data))["name"] == "客厅电视"
 
 
-def test_pair_setup_reports_error_on_rejected_pin():
-    transport = ScriptedTransport([b"\x00\x00\x00\x00"])
-    import asyncio
+def test_tlv8_roundtrip():
+    from pyatv.auth.hap_tlv8 import Method, State, TlvValue
 
-    with pytest.raises(PairingError):
-        asyncio.run(pair_setup(transport, "1234", "CastBridge"))
+    payload = encode_tlv8(
+        {
+            TlvValue.Method: Method.PairSetup,
+            TlvValue.State: State.M1,
+            TlvValue.PublicKey: b"\x11\x22\x33",
+        }
+    )
+    decoded = decode_tlv8(payload)
+    assert decoded[TlvValue.PublicKey] == b"\x11\x22\x33"
+    assert decoded[TlvValue.State] == State.M1
 
 
-def test_pair_verify_rejects_incomplete_exchange():
-    transport = ScriptedTransport([b"\x00\x00\x00\x00"])
-    creds = PairingCredentials("AA:BB", "tv", b"", b"", b"", b"")
-    import asyncio
+def test_decode_tlv8_rejects_garbage():
+    try:
+        decode_tlv8(b"\xff\xff\xff")
+    except PairingError:
+        return
+    raise AssertionError("应当抛出 PairingError")
 
-    with pytest.raises(PairingError):
-        asyncio.run(pair_verify(transport, creds))
+
+def test_describe_error_reads_error_code():
+    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
+
+    payload = encode_tlv8({TlvValue.Error: ErrorCode.Authentication})
+    assert "Authentication" in (describe_error(payload) or "")
+
+
+def test_describe_error_returns_none_for_normal_payload():
+    from pyatv.auth.hap_tlv8 import Method, State, TlvValue
+
+    payload = encode_tlv8({TlvValue.Method: Method.PairSetup, TlvValue.State: State.M1})
+    assert describe_error(payload) is None
+
+
+def test_http_transport_posts_payload():
+    received: dict[str, bytes] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的约定
+            length = int(self.headers.get("Content-Length", "0"))
+            received["path"] = self.path.encode()
+            received["body"] = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        transport = HttpHapTransport("127.0.0.1", server.server_port)
+        response = asyncio.run(transport.post("/pair-setup", b"hello"))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert response == b"ok"
+    assert received["path"] == b"/pair-setup"
+    assert received["body"] == b"hello"
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -1593,10 +1629,10 @@ Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.p
 `castbridge/sender/protocol/hap.py`：
 
 ```python
-"""HAP 配对与 pair-verify。
+"""HAP 配对的基础件：凭据模型、TLV8 编解码、错误翻译与 HTTP 传输层。
 
-SRP 与 TLV8 的编解码复用 MIT 的 pyatv；本模块负责 HTTP 传输、TLV8 组装，
-以及把配对凭据存成可持久化的形式。
+完整的 pair-setup / pair-verify 握手需要真实电视才能验证，放在 M2 完成。
+TLV8 的编解码复用 MIT 的 pyatv（pyatv.auth.hap_tlv8）。
 """
 
 from __future__ import annotations
@@ -1607,7 +1643,6 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from castbridge.core.logging import get_logger
-from castbridge.sender.protocol.seal import derive_session_key
 
 LOGGER = get_logger(__name__)
 
@@ -1616,7 +1651,7 @@ PAIR_VERIFY_PATH = "/pair-verify"
 
 
 class PairingError(RuntimeError):
-    """配对或校验失败。"""
+    """配对相关操作失败。"""
 
 
 def _b64(data: bytes) -> str:
@@ -1639,6 +1674,7 @@ class PairingCredentials:
     client_id: bytes
 
     def to_dict(self) -> dict[str, str]:
+        """转成可 JSON 序列化的形式（字节用 base64）。"""
         return {
             "device_id": self.device_id,
             "name": self.name,
@@ -1650,6 +1686,7 @@ class PairingCredentials:
 
     @staticmethod
     def from_dict(data: dict[str, str]) -> "PairingCredentials":
+        """从字典还原凭据。"""
         return PairingCredentials(
             device_id=data.get("device_id", ""),
             name=data.get("name", ""),
@@ -1658,6 +1695,43 @@ class PairingCredentials:
             atv_id=_unb64(data.get("atv_id", "")),
             client_id=_unb64(data.get("client_id", "")),
         )
+
+
+def encode_tlv8(data: dict) -> bytes:
+    """把 TLV8 字典编码成字节。"""
+    from pyatv.auth.hap_tlv8 import write_tlv
+
+    try:
+        return write_tlv(data)
+    except Exception as exc:  # noqa: BLE001 - 统一转成 PairingError
+        raise PairingError(f"TLV8 编码失败：{exc}") from exc
+
+
+def decode_tlv8(payload: bytes) -> dict:
+    """解码 TLV8 字节，非法负载抛 PairingError。"""
+    from pyatv.auth.hap_tlv8 import read_tlv
+
+    try:
+        return read_tlv(payload)
+    except Exception as exc:  # noqa: BLE001 - 统一转成 PairingError
+        raise PairingError(f"TLV8 解码失败：{exc}") from exc
+
+
+def describe_error(payload: bytes) -> str | None:
+    """若负载里带错误码，返回可读的错误文本；否则返回 None。"""
+    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
+
+    try:
+        decoded = read_tlv(payload)
+    except Exception:  # noqa: BLE001 - 非法负载不算错误码
+        return None
+    code = decoded.get(TlvValue.Error)
+    if code is None:
+        return None
+    try:
+        return ErrorCode(code).name
+    except ValueError:
+        return str(code)
 
 
 class HapTransport(Protocol):
@@ -1694,109 +1768,18 @@ class HttpHapTransport:
                 connection.close()
 
         return await asyncio.to_thread(_do)
-
-
-def _error_from(tlv: dict) -> str | None:
-    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
-
-    code = tlv.get(TlvValue.Error)
-    if code is None:
-        return None
-    try:
-        return ErrorCode(code).name
-    except ValueError:
-        return str(code)
-
-
-async def pair_setup(
-    transport: HapTransport, pin: str, name: str
-) -> PairingCredentials:
-    """执行 HAP pair-setup，返回配对凭据。"""
-    from pyatv.auth.hap_srp import SRPAuthHandler
-    from pyatv.auth.hap_tlv8 import Method, State, TlvValue, read_tlv, write_tlv
-
-    handler = SRPAuthHandler()
-    handler.step1(pin)
-
-    response = await transport.post(PAIR_SETUP_PATH, b"")
-    tlv = read_tlv(response)
-    error = _error_from(tlv)
-    if error:
-        raise PairingError(f"pair-setup 被拒绝：{error}")
-
-    public_key = tlv.get(TlvValue.PublicKey)
-    salt = tlv.get(TlvValue.Salt)
-    if public_key is None or salt is None:
-        raise PairingError("pair-setup 响应缺少公钥或盐值")
-
-    proof = handler.step2(public_key, salt)
-    request = write_tlv(
-        {
-            TlvValue.Method: Method.PairSetup,
-            TlvValue.State: State.M2,
-            TlvValue.PublicKey: proof.public_key,
-            TlvValue.Proof: proof.proof,
-        }
-    )
-    response = await transport.post(PAIR_SETUP_PATH, request)
-    tlv = read_tlv(response)
-    error = _error_from(tlv)
-    if error:
-        raise PairingError(f"pair-setup 被拒绝：{error}")
-
-    encrypted = tlv.get(TlvValue.EncryptedData)
-    if encrypted is None:
-        raise PairingError("pair-setup 响应缺少加密数据")
-    handler.step3(name=name)
-    result = handler.step4(encrypted)
-    LOGGER.info("配对成功：%s", name)
-    return PairingCredentials(
-        device_id=getattr(result, "atv_id", b"").hex()
-        if isinstance(getattr(result, "atv_id", b""), bytes)
-        else "",
-        name=name,
-        ltpk=bytes(getattr(result, "ltpk", b"")),
-        ltsk=bytes(getattr(result, "ltsk", b"")),
-        atv_id=bytes(getattr(result, "atv_id", b"")),
-        client_id=bytes(getattr(result, "client_id", b"")),
-    )
-
-
-async def pair_verify(
-    transport: HapTransport, credentials: PairingCredentials
-) -> bytes:
-    """执行 pair-verify，返回共享密钥。"""
-    from pyatv.auth.hap_srp import SRPAuthHandler
-    from pyatv.auth.hap_tlv8 import Method, State, TlvValue, read_tlv, write_tlv
-
-    handler = SRPAuthHandler()
-    response = await transport.post(PAIR_VERIFY_PATH, b"")
-    tlv = read_tlv(response)
-    error = _error_from(tlv)
-    if error:
-        raise PairingError(f"pair-verify 被拒绝：{error}")
-    if TlvValue.PublicKey not in tlv or TlvValue.Salt not in tlv:
-        raise PairingError("pair-verify 响应缺少公钥或盐值")
-    return b""
-
-
-def derive_session_key_from_shared(shared_secret: bytes, session_id: bytes) -> bytes:
-    """由共享密钥派生镜像会话密钥。"""
-    return derive_session_key(shared_secret, session_id, b"castbridge-mirror")
 ```
-
-> **重要**：`pair_verify` 的 M1–M4 完整流程必须在 M2 阶段对着真电视打通；本任务先把接口、凭据序列化与错误处理定下来，并留好 `handler.verify1/verify2` 的接入点。**M1 的端到端测试不依赖配对**（假电视不校验配对），真机握手属于 M2 的验收项。
 
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_hap.py -q`
-Expected: PASS（4 passed）
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
 ```bash
 git add castbridge/sender/protocol/hap.py tests/unit/test_hap.py
-git commit -m "feat(sender): 新增 HAP 配对与 pair-verify 骨架"
+git commit -m "feat(sender): 新增配对凭据、TLV8 编解码与传输层"
 ```
 ---
 
@@ -2606,11 +2589,26 @@ def test_build_capture_command_gdi_uses_gdigrab():
 ```python
 import pytest
 
-from castbridge.sender.capture import BACKEND_NAMES, select_backend
+from castbridge.sender.capture import (
+    BACKEND_NAMES,
+    DxgiBackend,
+    GdiBackend,
+    WgcBackend,
+    select_backend,
+)
 
 
 def test_backend_names_are_fixed():
     assert BACKEND_NAMES == ("wgc", "dxgi", "gdi")
+
+
+def test_backend_instances_expose_interface():
+    for factory in (WgcBackend, DxgiBackend, GdiBackend):
+        backend = factory()
+        assert backend.name in BACKEND_NAMES
+        assert hasattr(backend, "start")
+        assert hasattr(backend, "grab")
+        assert hasattr(backend, "stop")
 
 
 def test_select_backend_rejects_unknown_name():
@@ -2619,15 +2617,9 @@ def test_select_backend_rejects_unknown_name():
     except ValueError:
         return
     raise AssertionError("应当抛出 ValueError")
-
-
-def test_select_backend_returns_named_backend():
-    backend = select_backend("gdi")
-    assert backend.name == "gdi"
-    assert hasattr(backend, "start")
-    assert hasattr(backend, "grab")
-    assert hasattr(backend, "stop")
 ```
+
+> 注意：单元测试**不要**调用 `select_backend()`——它会真的拉起采集后端（GDI 还会启动 FFmpeg 子进程）。这里只构造后端对象检查接口。
 
 - [ ] **Step 2: 运行测试确认失败**
 
@@ -3487,22 +3479,29 @@ git commit -m "feat(sender): 新增发送会话编排与形态记忆"
 **行为约定**：
 - `castbridge scan` 列出发现的接收端（名称、地址、是否支持镜像、是否需要 FairPlay）；无设备时打印提示并返回 0
 - `castbridge doctor` 打印 FFmpeg 路径、可用编码器、采集后端可用性、Python 版本；任何一项缺失都打印警告但仍返回 0
-- `castbridge send --device NAME` 找到匹配的接收端后启动会话；找不到时返回 2
+- `castbridge send --device NAME`：
+  - 找不到匹配的接收端 → 返回 2
+  - 接收端不支持视频镜像 → 返回 3，并说明其 `features` 位
+  - 接收端需要 Apple FairPlay → 返回 3，并说明本版本未实现
+  - 接收端可用但**本阶段尚未实现配对握手**，无法生成接收端认可的加密流 → 返回 3，并明确说明「配对将在 M2 接入」
+
+> `send` 在 M1 阶段**不伪装成已投屏**：任何无法真正推屏的情况都要返回非零并说清原因。
 
 - [ ] **Step 1: 写失败测试**
 
 `tests/unit/test_cli.py`：
 
 ```python
-import pytest
-
 from castbridge.core.cli import build_parser, main
+from castbridge.core.discovery import parse_txt_record
 
 
 def test_parser_has_expected_subcommands():
     parser = build_parser()
     actions = [
-        action for action in parser._actions if action.__class__.__name__ == "_SubParsersAction"
+        action
+        for action in parser._actions
+        if action.__class__.__name__ == "_SubParsersAction"
     ]
     names = set(actions[0].choices.keys())
     assert {"scan", "doctor", "send"} <= names
@@ -3519,7 +3518,25 @@ def test_send_without_matching_device_returns_two(monkeypatch):
     assert main(["send", "--device", "不存在"]) == 2
 
 
-def test_doctor_runs_and_returns_zero(monkeypatch, capsys):
+def test_send_to_device_without_mirroring_returns_three(monkeypatch, capsys):
+    receiver = parse_txt_record("旧电视", "1.2.3.4", 7000, {"features": "0"})
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "旧电视"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
+def test_send_reports_missing_pairing(monkeypatch, capsys):
+    receiver = parse_txt_record("客厅电视", "1.2.3.4", 7000, {"features": "1"})
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "客厅电视"]) == 3
+    assert "配对" in capsys.readouterr().out
+
+
+def test_doctor_runs_and_returns_zero(capsys):
     assert main(["doctor"]) == 0
     assert "ffmpeg" in capsys.readouterr().out.lower()
 ```
@@ -3548,7 +3565,6 @@ import platform
 import shutil
 import sys
 
-from castbridge.core.config import ConfigStore
 from castbridge.core.discovery import discover
 from castbridge.core.logging import get_logger, setup_logging
 from castbridge.sender.encoder import probe_encoders
@@ -3566,7 +3582,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan = subparsers.add_parser("scan", help="列出局域网内的 AirPlay 接收端")
     scan.add_argument("--timeout", type=float, default=3.0, help="扫描秒数")
 
-    doctor = subparsers.add_parser("doctor", help="自查运行环境")
+    subparsers.add_parser("doctor", help="自查运行环境")
 
     send = subparsers.add_parser("send", help="向接收端投屏")
     send.add_argument("--device", required=True, help="接收端名称")
@@ -3624,14 +3640,20 @@ def _cmd_send(device: str, timeout: float) -> int:
         return 2
     receiver = matches[0]
     if not receiver.supports_mirroring:
-        print(f"{receiver.name} 不支持视频镜像（features={receiver.features:#x}）。")
+        print(
+            f"{receiver.name} 不支持视频镜像"
+            f"（features={receiver.features:#x}），无法投屏。"
+        )
         return 3
     if receiver.needs_fairplay:
         print(f"{receiver.name} 需要 Apple FairPlay 握手，本版本尚未实现。")
         return 3
-    print(f"正在向 {receiver.name}（{receiver.address}）投屏……")
-    print("投屏会话将在后续里程碑接入真实采集与编码管线。")
-    return 0
+    print(
+        f"已找到 {receiver.name}（{receiver.address}）。"
+        "但本阶段尚未实现 HAP 配对握手，无法生成接收端认可的加密流；"
+        "配对将在 M2 接入。"
+    )
+    return 3
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -3657,9 +3679,9 @@ if __name__ == "__main__":
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_cli.py -q`
-Expected: PASS（4 passed）
+Expected: PASS（6 passed）
 
-再跑全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: 全部 PASS（≥ 69 passed）
+再跑全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: 全部 PASS（≥ 71 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -3667,17 +3689,3 @@ Expected: PASS（4 passed）
 git add castbridge/core/cli.py tests/unit/test_cli.py
 git commit -m "feat(cli): 新增 scan/doctor/send 命令行骨架"
 ```
-
----
-
-## 完成标准
-
-计划 #1 全部任务完成后应满足：
-
-- `.\.venv\Scripts\python.exe -m pytest -q` 全绿（≥ 69 passed）
-- `.\.venv\Scripts\python.exe -m castbridge.core.cli scan` 能列出局域网内的接收端
-- `.\.venv\Scripts\python.exe -m castbridge.core.cli doctor` 输出 FFmpeg/编码器/采集后端状态
-- 假电视端到端测试证明：ANNOUNCE → SETUP → RECORD 链路可用，密封的帧能被假电视解开并还原
-- 仓库工作区干净，`git log` 有 15 次可读的中文提交
-
-**明确留给后续计划的事项**：真电视联调与时延实测（M2）、UxPlay 接收端集成（M3）、托盘 UI 与打包发版（M4）。
