@@ -20,3 +20,6 @@ dist/
 
 # 运行期
 *.log
+
+# Git worktree 工作目录
+.worktrees/
