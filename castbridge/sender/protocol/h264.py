@@ -9,6 +9,14 @@ _EXTENDED_PROFILES = (
     100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
 )
 
+# H.264 表 6-1：各色度格式的 SubWidthC / SubHeightC。
+# 4:2:0 是 (2, 2)，4:2:2 是 (2, 1)，4:4:4 是 (1, 1) —— 不能一律当成 4:2:0。
+_SUB_WIDTH_HEIGHT = {
+    1: (2, 2),  # 4:2:0
+    2: (2, 1),  # 4:2:2
+    3: (1, 1),  # 4:4:4
+}
+
 
 @dataclass(frozen=True)
 class AvcConfig:
@@ -139,8 +147,7 @@ def _parse_sps(sps: bytes) -> tuple[int, int, int, int]:
         crop_unit_x = 1
         crop_unit_y = 2 - frame_mbs_only
     else:
-        sub_width = 1 if chroma_array_type == 3 else 2
-        sub_height = 1 if chroma_array_type == 3 else 2
+        sub_width, sub_height = _SUB_WIDTH_HEIGHT[chroma_array_type]
         crop_unit_x = sub_width
         crop_unit_y = sub_height * (2 - frame_mbs_only)
     width -= crop_unit_x * (crop_left + crop_right)
