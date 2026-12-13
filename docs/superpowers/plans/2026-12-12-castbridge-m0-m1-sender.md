@@ -1114,7 +1114,8 @@ from castbridge.sender.protocol.flv import (
 )
 
 
-def test_reader_returns_config_then_frame():
+def test_reader_returns_config_then_frame() -> None:
+    """应依次解出 config 与 frame 两个视频 tag。"""
     stream = write_header()
     stream += write_video_tag("config", 0, b"\x01\x64\x00\x1f", keyframe=True)
     stream += write_video_tag("frame", 33, b"\x00\x00\x00\x02\x65", keyframe=True)
@@ -1126,7 +1127,8 @@ def test_reader_returns_config_then_frame():
     assert reader.tags == 2
 
 
-def test_reader_handles_partial_chunks():
+def test_reader_handles_partial_chunks() -> None:
+    """逐字节喂入也应解出完整的 tag。"""
     stream = write_header() + write_video_tag("frame", 40, b"\xaa\xbb", keyframe=True)
     reader = FlvReader()
     collected = []
@@ -1137,12 +1139,14 @@ def test_reader_handles_partial_chunks():
     assert collected[0].dts_ms == 40
 
 
-def test_non_frame_tag_is_ignored():
+def test_non_frame_tag_is_ignored() -> None:
+    """只有文件头时不应产出任何 tag。"""
     reader = FlvReader()
     assert reader.feed(write_header()) == []
 
 
-def test_reader_rejects_non_flv_stream():
+def test_reader_rejects_non_flv_stream() -> None:
+    """不是 FLV 开头的流必须抛 FlvError。"""
     reader = FlvReader()
     try:
         reader.feed(b"NOTFLV\x00\x00\x00\x09")
@@ -1151,7 +1155,8 @@ def test_reader_rejects_non_flv_stream():
     raise AssertionError("应当抛出 FlvError")
 
 
-def test_video_tag_dataclass_defaults():
+def test_video_tag_dataclass_defaults() -> None:
+    """VideoTag 的字段应按位置顺序保存。"""
     tag = VideoTag("frame", 1, 2, False, b"x")
     assert tag.pts_ms == 2
     assert tag.keyframe is False
@@ -1170,8 +1175,32 @@ Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.p
 # SPDX-License-Identifier: MIT
 #
 # 本文件改编自 MirrorBridge (https://github.com/draczer01/mirrorbridge) 的
-# mirrorbridge/mirror/flv.py，MIT 许可，版权归原作者所有。
-# 改编内容：模块路径、类型注解补充、中文 docstring。
+# mirrorbridge/mirror/flv.py。
+#
+# 原文件许可声明（MIT License）：
+#
+# Copyright (c) 2026 MirrorBridge contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+# 改编内容：模块路径与包结构、模块与函数 docstring 译为中文、
+# Optional[X] 标注改为 X | None、补充测试与使用说明。
 """FLV 容器的读写。
 
 AirPlay 镜像的视频不是裸 H.264，而是包在 FLV 里：每个 tag 自带长度，帧到齐即可用，
@@ -1243,11 +1272,13 @@ class FlvReader:
     """喂入字节流，每凑齐一个 tag 就返回。"""
 
     def __init__(self) -> None:
+        """创建一个空的读取器。"""
         self._buf = bytearray()
         self._header_done = False
         self.tags = 0
 
     def feed(self, chunk: bytes) -> list[VideoTag]:
+        """喂入字节流，每凑齐一个 tag 就返回。"""
         self._buf += chunk
         out: list[VideoTag] = []
         buf = self._buf
