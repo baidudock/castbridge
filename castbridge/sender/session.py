@@ -10,7 +10,7 @@ from castbridge.core.config import Settings
 from castbridge.core.discovery import AirPlayReceiver
 from castbridge.core.logging import get_logger
 from castbridge.sender.protocol.plist import dumps
-from castbridge.sender.protocol.rtsp import RtspClient
+from castbridge.sender.protocol.rtsp import MAX_INTERLEAVED_PAYLOAD, RtspClient
 from castbridge.sender.protocol.seal import Sealer
 
 LOGGER = get_logger(__name__)
@@ -39,6 +39,7 @@ class MirrorSession:
         sealer: Sealer,
         client: RtspClient | None = None,
     ) -> None:
+        """记录接收端、配置与密封器；连接在 setup() 里建立。"""
         self.receiver = receiver
         self.settings = settings
         self.sealer = sealer
@@ -71,7 +72,7 @@ class MirrorSession:
             ),
         )
         await self.client.setup(
-            f"rtsp://{self.receiver.address}/video",
+            f"rtsp://{self.receiver.address}:{self.receiver.port}/video",
             {
                 "Transport": "RTP/AVP/TCP;unicast;interleaved=0-1",
                 "Content-Type": "video/mp4",
@@ -79,7 +80,7 @@ class MirrorSession:
         )
         if self.settings.include_audio:
             await self.client.setup(
-                f"rtsp://{self.receiver.address}/audio",
+                f"rtsp://{self.receiver.address}:{self.receiver.port}/audio",
                 {
                     "Transport": "RTP/AVP/TCP;unicast;interleaved=2-3",
                     "Content-Type": "audio/mpeg",
@@ -100,6 +101,13 @@ class MirrorSession:
     async def send_frame(self, payload: bytes) -> int:
         """密封并推送一帧，返回本次使用的计数器。"""
         counter, sealed = self._next_sealed(payload)
+        # RTSP interleaved 的长度字段是 16 位，超了会在传输层抛一个泛化的
+        # ValueError；这里提前拦下来，把真正的帧大小与上限说清楚。
+        if len(sealed) > MAX_INTERLEAVED_PAYLOAD:
+            raise ValueError(
+                f"单帧 {len(sealed)} 字节超过 RTSP interleaved 上限 "
+                f"{MAX_INTERLEAVED_PAYLOAD} 字节，发送方需要先分片"
+            )
         await self.client.send_interleaved(0, sealed)
         return counter
 

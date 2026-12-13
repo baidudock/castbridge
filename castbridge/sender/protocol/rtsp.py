@@ -12,6 +12,9 @@ LOGGER = get_logger(__name__)
 
 RTSP_VERSION = "RTSP/1.0"
 
+# RTSP interleaved 的负载长度字段是 16 位，单次发送的上限就是 65535 字节。
+MAX_INTERLEAVED_PAYLOAD = 0xFFFF
+
 
 @dataclass(frozen=True)
 class RtspResponse:
@@ -166,8 +169,11 @@ class RtspClient:
         """按 RTSP interleaved 格式发送一帧数据（$ + 通道 + 2 字节长度 + 负载）。"""
         if self._writer is None:
             raise RuntimeError("尚未连接")
-        if len(payload) > 0xFFFF:
-            raise ValueError("单帧超过 interleaved 长度上限")
+        if len(payload) > MAX_INTERLEAVED_PAYLOAD:
+            raise ValueError(
+                f"单帧 {len(payload)} 字节超过 interleaved 上限 "
+                f"{MAX_INTERLEAVED_PAYLOAD} 字节"
+            )
         frame = b"$" + bytes([channel]) + struct.pack(">H", len(payload)) + payload
         self._writer.write(frame)
         await self._writer.drain()
