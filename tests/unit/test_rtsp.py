@@ -97,6 +97,48 @@ def test_client_sends_request_over_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
     assert sent["data"].count(b"CSeq:") == 1
 
 
+def test_client_requests_include_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    """请求 URL 必须带上端口：省略端口等于用默认的 554，真电视会拒绝这次会话。"""
+    sent: dict[str, bytes] = {}
+
+    class FakeStream:
+        async def readuntil(self, separator: bytes) -> bytes:
+            return b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n"
+
+        async def readexactly(self, count: int) -> bytes:
+            return b""
+
+        def write(self, data: bytes) -> None:
+            sent["data"] = sent.get("data", b"") + data
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def fake_open(host: str, port: int, **kwargs) -> tuple[FakeStream, FakeStream]:
+        return FakeStream(), FakeStream()
+
+    monkeypatch.setattr("asyncio.open_connection", fake_open)
+
+    async def scenario() -> None:
+        client = RtspClient("1.2.3.4", port=7000)
+        await client.connect()
+        await client.announce({}, b"")
+        await client.record({}, b"")
+        await client.flush({})
+        await client.close()
+
+    asyncio.run(scenario())
+    assert b"ANNOUNCE rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+    assert b"RECORD rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+    assert b"FLUSH rtsp://1.2.3.4:7000/live RTSP/1.0" in sent["data"]
+
+
 def test_client_reads_response_body_by_response_content_length(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

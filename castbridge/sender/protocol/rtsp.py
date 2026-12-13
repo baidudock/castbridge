@@ -64,7 +64,7 @@ def parse_response(raw: bytes) -> RtspResponse:
 
 
 def content_length(head: bytes) -> int:
-    """从**响应头**里取 Content-Length；缺失或非法时按 0 处理。"""
+    """从**报文头**里取 Content-Length（请求/响应都适用）；缺失或非法时按 0 处理。"""
     for line in head.decode("utf-8", "replace").split("\r\n")[1:]:
         key, sep, value = line.partition(":")
         if sep and key.strip().lower() == "content-length":
@@ -132,10 +132,18 @@ class RtspClient:
         LOGGER.debug("%s -> %s", req.method, response.status)
         return response
 
+    def _live_url(self) -> str:
+        """返回会话用的 RTSP URL。
+
+        端口必须写出来：省略端口等于用默认的 554，而 AirPlay 的 RTSP 在 7000，
+        真电视会直接拒绝这个请求。
+        """
+        return f"rtsp://{self.address}:{self.port}/live"
+
     async def announce(self, headers: dict[str, str], body: bytes) -> RtspResponse:
         """发送 ANNOUNCE 请求。"""
         return await self.request(
-            RtspRequest("ANNOUNCE", f"rtsp://{self.address}/live", headers, body)
+            RtspRequest("ANNOUNCE", self._live_url(), headers, body)
         )
 
     async def setup(self, url: str, headers: dict[str, str]) -> RtspResponse:
@@ -145,13 +153,13 @@ class RtspClient:
     async def record(self, headers: dict[str, str], body: bytes) -> RtspResponse:
         """发送 RECORD 请求。"""
         return await self.request(
-            RtspRequest("RECORD", f"rtsp://{self.address}/live", headers, body)
+            RtspRequest("RECORD", self._live_url(), headers, body)
         )
 
     async def flush(self, headers: dict[str, str]) -> RtspResponse:
         """发送 FLUSH 请求。"""
         return await self.request(
-            RtspRequest("FLUSH", f"rtsp://{self.address}/live", headers, b"")
+            RtspRequest("FLUSH", self._live_url(), headers, b"")
         )
 
     async def send_interleaved(self, channel: int, payload: bytes) -> None:
