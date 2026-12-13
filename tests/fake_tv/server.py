@@ -1,0 +1,176 @@
+"""一台假的 AirPlay 接收端，用来在没有真电视时验证发送端。
+
+它实现我们关心的那一部分协议：ANNOUNCE / SETUP / RECORD，以及 RTSP interleaved
+数据帧；收到的密文用同一个密钥解开，还原出明文帧供断言。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from dataclasses import dataclass, field
+
+from castbridge.sender.protocol.rtsp import RtspRequest
+from castbridge.sender.protocol.seal import SealedFrame, Sealer
+
+INTERLEAVED = 0x24
+DEFAULT_TRANSPORT = "RTP/AVP/TCP;unicast;interleaved=0-1"
+
+
+def first_interleaved_channel(transport: str) -> int | None:
+    """从 Transport 头里取出 interleaved 的第一个通道号，取不到返回 None。"""
+    for part in transport.split(";"):
+        key, _, value = part.strip().partition("=")
+        if key.strip().lower() == "interleaved":
+            first = value.split("-")[0].strip()
+            if first.isdigit():
+                return int(first)
+    return None
+
+
+@dataclass
+class FakeTvSession:
+    """一次镜像会话中假电视记录到的内容。"""
+
+    video_frames: list[bytes] = field(default_factory=list)
+    audio_frames: list[bytes] = field(default_factory=list)
+    setup_order: list[str] = field(default_factory=list)
+    headers: dict[str, str] = field(default_factory=dict)
+    announced: bool = False
+    recorded: bool = False
+
+
+class FakeAirPlayTv:
+    """假电视：一个最小 RTSP 服务端。"""
+
+    def __init__(
+        self, host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.session = FakeTvSession()
+        self._server: asyncio.AbstractServer | None = None
+        self._sealer = Sealer(sealer_key)
+        self._tasks: list[asyncio.Task[None]] = []
+        self._channel_kind: dict[int, str] = {}
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._handle, self.host, self.port)
+        self.port = self._server.sockets[0].getsockname()[1]
+
+    async def stop(self) -> None:
+        for task in self._tasks:
+            task.cancel()
+        self._tasks.clear()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+
+    async def _handle(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        buffer = bytearray()
+        try:
+            while True:
+                chunk = await reader.read(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+                while buffer:
+                    if buffer[0] == INTERLEAVED:
+                        if len(buffer) < 4:
+                            break
+                        channel = buffer[1]
+                        length = struct.unpack_from(">H", buffer, 2)[0]
+                        if len(buffer) < 4 + length:
+                            break
+                        payload = bytes(buffer[4 : 4 + length])
+                        del buffer[: 4 + length]
+                        self._on_interleaved(channel, payload)
+                        continue
+
+                    index = buffer.find(b"\r\n\r\n")
+                    if index < 0:
+                        break
+                    head = bytes(buffer[:index])
+                    lines = head.decode("utf-8", "replace").split("\r\n")
+                    if not lines or not lines[0]:
+                        del buffer[: index + 4]
+                        continue
+                    parts = lines[0].split(" ", 2)
+                    method = parts[0]
+                    url = parts[1] if len(parts) > 1 else "/"
+                    headers: dict[str, str] = {}
+                    for line in lines[1:]:
+                        if ":" in line:
+                            key, _, value = line.partition(":")
+                            headers[key.strip().lower()] = value.strip()
+                    length = int(headers.get("content-length", "0") or 0)
+                    if len(buffer) < index + 4 + length:
+                        break
+                    body = bytes(buffer[index + 4 : index + 4 + length])
+                    del buffer[: index + 4 + length]
+                    await self._dispatch(RtspRequest(method, url, headers, body), writer)
+        except (asyncio.IncompleteReadError, ConnectionResetError):
+            pass
+        finally:
+            writer.close()
+
+    def _on_interleaved(self, channel: int, payload: bytes) -> None:
+        """解开一帧密文，按通道分到视频或音频列表。"""
+        kind = self._channel_kind.get(channel)
+        if kind is None:
+            return
+        try:
+            sealed = SealedFrame.from_bytes(payload)
+            plain = self._sealer.open(sealed)
+        except Exception:  # noqa: BLE001 - 解不开就当噪声丢弃
+            return
+        if kind == "audio":
+            self.session.audio_frames.append(plain)
+        else:
+            self.session.video_frames.append(plain)
+
+    async def _dispatch(
+        self, request: RtspRequest, writer: asyncio.StreamWriter
+    ) -> None:
+        cseq = request.headers.get("cseq", "1")
+        if request.method == "ANNOUNCE":
+            self.session.announced = True
+            self.session.headers.update(request.headers)
+            await self._reply(writer, 200, "OK", cseq)
+        elif request.method == "SETUP":
+            kind = "audio" if "audio" in request.url.lower() else "video"
+            self.session.setup_order.append(kind)
+            transport = request.headers.get("transport", "")
+            channel = first_interleaved_channel(transport)
+            if channel is not None:
+                self._channel_kind[channel] = kind
+            await self._reply(
+                writer,
+                200,
+                "OK",
+                cseq,
+                extra={"Transport": transport or DEFAULT_TRANSPORT},
+            )
+        elif request.method == "RECORD":
+            self.session.recorded = True
+            await self._reply(writer, 200, "OK", cseq)
+        else:
+            await self._reply(writer, 200, "OK", cseq)
+
+    async def _reply(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        cseq: str,
+        extra: dict[str, str] | None = None,
+    ) -> None:
+        payload = f"RTSP/1.0 {status} {reason}\r\nCSeq: {cseq}\r\n".encode("utf-8")
+        for key, value in (extra or {}).items():
+            payload += f"{key}: {value}\r\n".encode("utf-8")
+        payload += b"Content-Length: 0\r\n\r\n"
+        writer.write(payload)
+        await writer.drain()
