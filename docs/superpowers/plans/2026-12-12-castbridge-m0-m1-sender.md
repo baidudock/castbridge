@@ -4476,11 +4476,16 @@ git commit -m "feat(sender): 新增发送会话编排与形态记忆"
 `tests/unit/test_cli.py`：
 
 ```python
+from __future__ import annotations
+
+import pytest
+
 from castbridge.core.cli import build_parser, main
 from castbridge.core.discovery import parse_txt_record
 
 
-def test_parser_has_expected_subcommands():
+def test_parser_has_expected_subcommands() -> None:
+    """三个子命令都要在解析器里。"""
     parser = build_parser()
     actions = [
         action
@@ -4491,18 +4496,27 @@ def test_parser_has_expected_subcommands():
     assert {"scan", "doctor", "send"} <= names
 
 
-def test_scan_without_devices_returns_zero(monkeypatch, capsys):
+def test_scan_without_devices_returns_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """没发现设备时要打印提示并返回 0。"""
     monkeypatch.setattr("castbridge.core.cli.discover", lambda timeout=3.0: [])
     assert main(["scan"]) == 0
     assert "未发现" in capsys.readouterr().out
 
 
-def test_send_without_matching_device_returns_two(monkeypatch):
+def test_send_without_matching_device_returns_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """找不到匹配的设备要返回 2。"""
     monkeypatch.setattr("castbridge.core.cli.discover", lambda timeout=3.0: [])
     assert main(["send", "--device", "不存在"]) == 2
 
 
-def test_send_to_device_without_mirroring_returns_three(monkeypatch, capsys):
+def test_send_to_device_without_mirroring_returns_three(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """设备不支持镜像要返回 3 并说明 features。"""
     receiver = parse_txt_record("旧电视", "1.2.3.4", 7000, {"features": "0"})
     monkeypatch.setattr(
         "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
@@ -4511,7 +4525,10 @@ def test_send_to_device_without_mirroring_returns_three(monkeypatch, capsys):
     assert "不支持" in capsys.readouterr().out
 
 
-def test_send_reports_missing_pairing(monkeypatch, capsys):
+def test_send_reports_missing_pairing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """设备可用但没实现配对时要返回 3 并说明原因。"""
     receiver = parse_txt_record("客厅电视", "1.2.3.4", 7000, {"features": "1"})
     monkeypatch.setattr(
         "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
@@ -4520,7 +4537,36 @@ def test_send_reports_missing_pairing(monkeypatch, capsys):
     assert "配对" in capsys.readouterr().out
 
 
-def test_doctor_runs_and_returns_zero(capsys):
+def test_send_matches_bare_device_name(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """mDNS 实例名是全名，但用户只会敲裸名 —— 两种都要能匹配上。"""
+    receiver = parse_txt_record(
+        "客厅电视._airplay._tcp.local.", "1.2.3.4", 7000, {"features": "0"}
+    )
+    monkeypatch.setattr(
+        "castbridge.core.cli.discover", lambda timeout=3.0: [receiver]
+    )
+    assert main(["send", "--device", "客厅电视"]) == 3
+    assert "不支持" in capsys.readouterr().out
+
+
+def test_doctor_runs_and_returns_zero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """doctor 要能跑完并返回 0；测试里不真的拉起采集后端。"""
+
+    class FakeBackend:
+        """假的采集后端，只提供 doctor 用到的 name 与 stop。"""
+
+        name = "wgc"
+
+        def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "castbridge.sender.capture.select_backend", lambda: FakeBackend()
+    )
     assert main(["doctor"]) == 0
     assert "ffmpeg" in capsys.readouterr().out.lower()
 ```
@@ -4549,7 +4595,7 @@ import platform
 import shutil
 import sys
 
-from castbridge.core.discovery import discover
+from castbridge.core.discovery import AirPlayReceiver, discover
 from castbridge.core.logging import get_logger, setup_logging
 from castbridge.sender.encoder import probe_encoders
 
@@ -4576,6 +4622,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_scan(timeout: float) -> int:
+    """列出局域网内的 AirPlay 接收端。"""
     receivers = discover(timeout=timeout)
     if not receivers:
         print("未发现 AirPlay 接收端。检查是否在同一局域网、是否开启了访客网络隔离。")
@@ -4592,6 +4639,7 @@ def _cmd_scan(timeout: float) -> int:
 
 
 def _cmd_doctor() -> int:
+    """自查运行环境：FFmpeg、编码器、采集后端、Python 版本。"""
     print(f"Python: {platform.python_version()} ({sys.executable})")
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg:
@@ -4614,9 +4662,21 @@ def _cmd_doctor() -> int:
     return 0
 
 
+def _matches_device(item: AirPlayReceiver, device: str) -> bool:
+    """按裸名或完整 mDNS 实例名匹配设备。
+
+    AirPlayReceiver.name 存的是完整实例名（例如「客厅电视._airplay._tcp.local.」），
+    而用户只会敲裸名，两种都要认。
+    """
+    label = item.name.split(".")[0]
+    wanted = device.strip().lower()
+    return wanted in (item.name.lower(), label.lower())
+
+
 def _cmd_send(device: str, timeout: float) -> int:
+    """向指定接收端投屏；无法真正推屏时返回非零并说清原因。"""
     receivers = discover(timeout=timeout)
-    matches = [item for item in receivers if item.name == device]
+    matches = [item for item in receivers if _matches_device(item, device)]
     if not matches:
         print(f"未找到名为 {device!r} 的接收端。可用设备：")
         for item in receivers:
@@ -4663,7 +4723,7 @@ if __name__ == "__main__":
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_cli.py -q`
-Expected: PASS（6 passed）
+Expected: PASS（7 passed）
 
 再跑全量：Run: `.\.venv\Scripts\python.exe -m pytest -q` → Expected: 全部 PASS（≥ 71 passed）
 
