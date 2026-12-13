@@ -11,7 +11,7 @@ from castbridge.core.logging import get_logger
 
 LOGGER = get_logger(__name__)
 
-SERVICE_TYPE = "_airplay._tcp"
+SERVICE_TYPE = "_airplay._tcp.local."
 
 FEATURE_VIDEO_MIRROR = 0x00000001
 FEATURE_NEEDS_FAIRPLAY = 0x00004000
@@ -33,21 +33,26 @@ class AirPlayReceiver:
 
     @property
     def supports_mirroring(self) -> bool:
-        """是否支持视频镜像（features 的 bit 0 置位）。"""
+        """是否支持视频镜像（features 的 bit 0）。"""
         return bool(self.features & FEATURE_VIDEO_MIRROR)
 
     @property
     def needs_fairplay(self) -> bool:
-        """是否需要 Apple FairPlay 握手（features 的 bit 14 置位）。"""
+        """是否需要 Apple FairPlay 握手（features 的 bit 14）。"""
         return bool(self.features & FEATURE_NEEDS_FAIRPLAY)
 
 
 def _parse_features(raw: str) -> int:
+    """解析 features 位掩码，支持 0x 前缀十六进制、裸十六进制与十进制。"""
     raw = (raw or "").strip()
     if not raw:
         return 0
     try:
         return int(raw, 0)
+    except ValueError:
+        pass
+    try:
+        return int(raw, 16)
     except ValueError:
         LOGGER.warning("无法解析 features=%r，按 0 处理", raw)
         return 0
@@ -71,7 +76,10 @@ def parse_txt_record(
     )
 
 
-def _decode(value: bytes) -> str:
+def _decode(value: bytes | None) -> str:
+    """把 TXT 属性的字节值解码成文本；没有值的布尔属性返回空串。"""
+    if value is None:
+        return ""
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError:
@@ -79,42 +87,53 @@ def _decode(value: bytes) -> str:
 
 
 def discover(timeout: float = 3.0) -> list[AirPlayReceiver]:
-    """浏览 _airplay._tcp，返回超时前发现的接收端列表。"""
+    """浏览 _airplay._tcp.local.，返回超时前发现的接收端列表。"""
     from zeroconf import ServiceBrowser, Zeroconf
 
     found: dict[str, AirPlayReceiver] = {}
 
     class _Listener:
+        """zeroconf 的 ServiceListener 实现。"""
+
         def add_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """收到新服务时读取并解析它的 TXT 记录。"""
             try:
                 info = zc.get_service_info(type_, name, timeout=int(timeout * 1000))
+                if info is None:
+                    return
+                addresses = (
+                    info.parsed_addresses()
+                    if hasattr(info, "parsed_addresses")
+                    else []
+                )
+                if not addresses:
+                    raw = info.addresses or []
+                    addresses = [socket.inet_ntoa(addr) for addr in raw]
+                if not addresses:
+                    return
+                txt = {
+                    _decode(key): _decode(value)
+                    for key, value in (info.properties or {}).items()
+                }
+                receiver = parse_txt_record(
+                    name, addresses[0], info.port or 7000, txt
+                )
             except Exception:  # noqa: BLE001 - 单个服务失败不应中断扫描
                 LOGGER.exception("读取服务信息失败: %s", name)
                 return
-            if info is None:
-                return
-            addresses = info.parsed_addresses() if hasattr(info, "parsed_addresses") else []
-            if not addresses:
-                raw = info.addresses or []
-                addresses = [socket.inet_ntoa(addr) for addr in raw]
-            if not addresses:
-                return
-            txt = {
-                _decode(key): _decode(value)
-                for key, value in (info.properties or {}).items()
-            }
-            receiver = parse_txt_record(name, addresses[0], info.port or 7000, txt)
             found[name] = receiver
 
         def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """服务信息更新时重新解析。"""
             self.add_service(zc, type_, name)
 
         def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
+            """服务下线时从结果里移除。"""
             found.pop(name, None)
 
     zeroconf = Zeroconf()
     try:
-        browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listeners=[_Listener()])
+        browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listener=_Listener())
         time.sleep(timeout)
         browser.cancel()
     finally:
