@@ -1916,11 +1916,13 @@ git commit -m "feat(sender): 新增会话密钥派生与 ChaCha20-Poly1305 密�
 - Produces:
   - `@dataclass(frozen=True) class PairingCredentials`：`device_id: str`、`name: str`、`ltpk: bytes`、`ltsk: bytes`、`atv_id: bytes`、`client_id: bytes`；方法 `to_dict() -> dict[str, str]`、`from_dict(data: dict[str, str]) -> PairingCredentials`
   - `class PairingError(RuntimeError)`
-  - `def encode_tlv8(data: dict) -> bytes`（TLV8 编码，底层用 pyatv 的 `hap_tlv8.write_tlv`）
-  - `def decode_tlv8(payload: bytes) -> dict`（TLV8 解码；负载非法时抛 `PairingError`）
+  - `def encode_tlv8(data: dict) -> bytes`（TLV8 编码，底层用 pyatv 的 `hap_tlv8.write_tlv`；`IntEnum` 值自动转成小端字节）
+  - `def decode_tlv8(payload: bytes) -> dict`（TLV8 解码；**自行校验 tag/length/value 结构**，负载非法时抛 `PairingError`；返回原始字节值）
   - `def describe_error(payload: bytes) -> str | None`（从错误 TLV 里取出可读错误文本；不是错误则返回 `None`）
   - `class HapTransport(Protocol)`：`async def post(path: str, payload: bytes) -> bytes`
   - `class HttpHapTransport`：`__init__(address: str, port: int, timeout: float = 10.0)`，实现 `post`
+
+> **pyatv 0.18.0 的 `hap_tlv8` 实测事实**（控制器已核对源码并验证）：① HAP 的 State TLV（类型 6）在 pyatv 里叫 **`TlvValue.SeqNo`**，没有 `TlvValue.State`；② `write_tlv` 要求**所有值都是字节**（内部取 `len(value)`），传枚举会抛 `TypeError`，所以枚举必须由 `encode_tlv8` 转成小端字节；③ `read_tlv` **不做任何结构校验** —— `read_tlv(b"\xff\xff\xff")` 返回 `{255: b"\xff"}` 而不抛异常，`read_tlv(b"\x01")` 抛 `IndexError`，所以「非法负载抛 `PairingError`」这条契约必须由 `decode_tlv8` 自行实现结构校验来兑现；④ 解出来的 TLV 值是**字节**，`ErrorCode(code)` 需要先 `int.from_bytes(code, "little")` 才能翻译出枚举名。
 
 **范围说明（重要）**：本任务只交付**配对所需的基础件**——凭据模型、TLV8 编解码、错误翻译与 HTTP 传输层。完整的 HAP 握手（`pair-setup` 的 M1–M4 与 `pair-verify`）依赖真实电视才能验证，**放到 M2 完成**。M1 的端到端测试走假电视桩，假电视不校验配对，因此不受影响。本任务不得出现返回空值或 `NotImplementedError` 的占位函数。
 
@@ -1945,6 +1947,7 @@ from castbridge.sender.protocol.hap import (
 
 
 def _credentials() -> PairingCredentials:
+    """构造一组固定的配对凭据。"""
     return PairingCredentials(
         device_id="AA:BB:CC:DD:EE:FF",
         name="客厅电视",
@@ -1955,33 +1958,41 @@ def _credentials() -> PairingCredentials:
     )
 
 
-def test_credentials_roundtrip_through_dict():
+def test_credentials_roundtrip_through_dict() -> None:
+    """凭据经字典往返后应完全相等。"""
     restored = PairingCredentials.from_dict(_credentials().to_dict())
     assert restored == _credentials()
 
 
-def test_credentials_dict_is_json_safe():
+def test_credentials_dict_is_json_safe() -> None:
+    """凭据字典必须能被 JSON 序列化。"""
     data = _credentials().to_dict()
     assert all(isinstance(value, str) for value in data.values())
     assert json.loads(json.dumps(data))["name"] == "客厅电视"
 
 
-def test_tlv8_roundtrip():
+def test_tlv8_roundtrip() -> None:
+    """TLV8 编码后应能原样解回。
+
+    注意 pyatv 0.18.0 里 HAP 的 State TLV（类型 6）叫 ``TlvValue.SeqNo``，
+    没有 ``TlvValue.State``；枚举值由 ``encode_tlv8`` 自动转成小端字节。
+    """
     from pyatv.auth.hap_tlv8 import Method, State, TlvValue
 
     payload = encode_tlv8(
         {
             TlvValue.Method: Method.PairSetup,
-            TlvValue.State: State.M1,
+            TlvValue.SeqNo: State.M1,
             TlvValue.PublicKey: b"\x11\x22\x33",
         }
     )
     decoded = decode_tlv8(payload)
     assert decoded[TlvValue.PublicKey] == b"\x11\x22\x33"
-    assert decoded[TlvValue.State] == State.M1
+    assert decoded[TlvValue.SeqNo] == b"\x01"
 
 
-def test_decode_tlv8_rejects_garbage():
+def test_decode_tlv8_rejects_garbage() -> None:
+    """长度字段越界的负载必须抛 PairingError。"""
     try:
         decode_tlv8(b"\xff\xff\xff")
     except PairingError:
@@ -1989,21 +2000,33 @@ def test_decode_tlv8_rejects_garbage():
     raise AssertionError("应当抛出 PairingError")
 
 
-def test_describe_error_reads_error_code():
+def test_decode_tlv8_rejects_truncated() -> None:
+    """被截断的 TLV8 负载必须抛 PairingError。"""
+    try:
+        decode_tlv8(b"\x01")
+    except PairingError:
+        return
+    raise AssertionError("应当抛出 PairingError")
+
+
+def test_describe_error_reads_error_code() -> None:
+    """错误 TLV 应翻译成可读的枚举名。"""
     from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
 
     payload = encode_tlv8({TlvValue.Error: ErrorCode.Authentication})
     assert "Authentication" in (describe_error(payload) or "")
 
 
-def test_describe_error_returns_none_for_normal_payload():
+def test_describe_error_returns_none_for_normal_payload() -> None:
+    """不是错误负载时返回 None。"""
     from pyatv.auth.hap_tlv8 import Method, State, TlvValue
 
-    payload = encode_tlv8({TlvValue.Method: Method.PairSetup, TlvValue.State: State.M1})
+    payload = encode_tlv8({TlvValue.Method: Method.PairSetup, TlvValue.SeqNo: State.M1})
     assert describe_error(payload) is None
 
 
-def test_http_transport_posts_payload():
+def test_http_transport_posts_payload() -> None:
+    """HTTP 传输层应把负载 POST 到指定路径。"""
     received: dict[str, bytes] = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -2055,6 +2078,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import Protocol
 
 from castbridge.core.logging import get_logger
@@ -2070,10 +2094,12 @@ class PairingError(RuntimeError):
 
 
 def _b64(data: bytes) -> str:
+    """把字节编码成 base64 文本。"""
     return base64.b64encode(data).decode("ascii")
 
 
 def _unb64(data: str) -> bytes:
+    """把 base64 文本解码回字节。"""
     return base64.b64decode(data.encode("ascii"))
 
 
@@ -2100,32 +2126,58 @@ class PairingCredentials:
         }
 
     @staticmethod
-    def from_dict(data: dict[str, str]) -> "PairingCredentials":
-        """从字典还原凭据。"""
-        return PairingCredentials(
-            device_id=data.get("device_id", ""),
-            name=data.get("name", ""),
-            ltpk=_unb64(data.get("ltpk", "")),
-            ltsk=_unb64(data.get("ltsk", "")),
-            atv_id=_unb64(data.get("atv_id", "")),
-            client_id=_unb64(data.get("client_id", "")),
-        )
+    def from_dict(data: dict[str, str]) -> PairingCredentials:
+        """从字典还原凭据；字段不是合法 base64 时抛 PairingError。"""
+        try:
+            return PairingCredentials(
+                device_id=data.get("device_id", ""),
+                name=data.get("name", ""),
+                ltpk=_unb64(data.get("ltpk", "")),
+                ltsk=_unb64(data.get("ltsk", "")),
+                atv_id=_unb64(data.get("atv_id", "")),
+                client_id=_unb64(data.get("client_id", "")),
+            )
+        except ValueError as exc:
+            raise PairingError(f"配对凭据格式非法：{exc}") from exc
 
 
 def encode_tlv8(data: dict) -> bytes:
-    """把 TLV8 字典编码成字节。"""
+    """把 TLV8 字典编码成字节；枚举值按小端整数编码。
+
+    pyatv 的 ``write_tlv`` 要求所有值都是字节（它内部要取 ``len(value)``），
+    所以这里先把 ``IntEnum``（Method / State / ErrorCode）转成小端字节。
+    """
     from pyatv.auth.hap_tlv8 import write_tlv
 
+    payload = {
+        int(key): value.to_bytes(1, "little") if isinstance(value, IntEnum) else value
+        for key, value in data.items()
+    }
     try:
-        return write_tlv(data)
+        return write_tlv(payload)
     except Exception as exc:  # noqa: BLE001 - 统一转成 PairingError
         raise PairingError(f"TLV8 编码失败：{exc}") from exc
 
 
 def decode_tlv8(payload: bytes) -> dict:
-    """解码 TLV8 字节，非法负载抛 PairingError。"""
+    """解码 TLV8 字节，非法负载抛 PairingError。
+
+    pyatv 的 ``read_tlv`` 不做结构校验（长度字段越界也只是把值截短），
+    所以这里先自己走一遍 tag/length/value 结构，确认合法再交给它解码。
+    返回的字典是原始字节值，调用方按 TLV 类型自行解释。
+    """
     from pyatv.auth.hap_tlv8 import read_tlv
 
+    if not payload:
+        raise PairingError("TLV8 负载为空")
+    pos = 0
+    while pos < len(payload):
+        if pos + 2 > len(payload):
+            raise PairingError(f"TLV8 负载在偏移 {pos} 处被截断")
+        length = payload[pos + 1]
+        if pos + 2 + length > len(payload):
+            raise PairingError(f"TLV8 长度字段越界：偏移 {pos}，长度 {length}")
+        pos += 2 + length
     try:
         return read_tlv(payload)
     except Exception as exc:  # noqa: BLE001 - 统一转成 PairingError
@@ -2134,15 +2186,16 @@ def decode_tlv8(payload: bytes) -> dict:
 
 def describe_error(payload: bytes) -> str | None:
     """若负载里带错误码，返回可读的错误文本；否则返回 None。"""
-    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue
+    from pyatv.auth.hap_tlv8 import ErrorCode, TlvValue, read_tlv
 
     try:
         decoded = read_tlv(payload)
     except Exception:  # noqa: BLE001 - 非法负载不算错误码
         return None
-    code = decoded.get(TlvValue.Error)
-    if code is None:
+    raw = decoded.get(TlvValue.Error)
+    if raw is None:
         return None
+    code = int.from_bytes(raw, "little")
     try:
         return ErrorCode(code).name
     except ValueError:
@@ -2152,18 +2205,22 @@ def describe_error(payload: bytes) -> str | None:
 class HapTransport(Protocol):
     """HAP 端点需要的最小 HTTP 能力。"""
 
-    async def post(self, path: str, payload: bytes) -> bytes: ...
+    async def post(self, path: str, payload: bytes) -> bytes:
+        """向指定路径 POST 二进制负载并返回响应体。"""
+        ...
 
 
 class HttpHapTransport:
     """用标准库 http.client 直连设备的 HAP 端点。"""
 
     def __init__(self, address: str, port: int, timeout: float = 10.0) -> None:
+        """记录设备地址、端口与超时。"""
         self.address = address
         self.port = port
         self.timeout = timeout
 
     async def post(self, path: str, payload: bytes) -> bytes:
+        """异步 POST 二进制负载；实际请求放在线程里执行。"""
         import http.client
 
         def _do() -> bytes:
@@ -2188,7 +2245,7 @@ class HttpHapTransport:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_hap.py -q`
-Expected: PASS（7 passed）
+Expected: PASS（8 passed）
 
 - [ ] **Step 5: 提交**
 
