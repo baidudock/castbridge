@@ -831,6 +831,7 @@ Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.core.dis
 from __future__ import annotations
 
 import socket
+import time
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -940,8 +941,6 @@ def discover(timeout: float = 3.0) -> list[AirPlayReceiver]:
     zeroconf = Zeroconf()
     try:
         browser = ServiceBrowser(zeroconf, SERVICE_TYPE, listeners=[_Listener()])
-        import time
-
         time.sleep(timeout)
         browser.cancel()
     finally:
