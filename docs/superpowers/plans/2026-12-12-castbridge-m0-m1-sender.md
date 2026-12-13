@@ -3369,9 +3369,41 @@ def test_wgc_backend_matches_installed_windows_capture() -> None:
     params = inspect.signature(module.WindowsCapture.__init__).parameters
     assert "cursor_capture" in params, "windows-capture 2.x 用 cursor_capture"
     assert "monitor_index" in params
-    for method in ("on_frame_arrived", "on_closed", "start_free_threaded"):
+    for method in ("event", "start_free_threaded"):
         assert hasattr(module.WindowsCapture, method), method
+    assert hasattr(module.CaptureControl, "stop"), "stop 在 CaptureControl 上"
     assert not hasattr(module.Frame, "to_array"), "Frame 用 frame_buffer"
+    # 2.x 的 event() 按**回调函数名**分派，名字必须是这两个
+    dispatch = inspect.getsource(module.WindowsCapture.event)
+    assert "on_frame_arrived" in dispatch
+    assert "on_closed" in dispatch
+
+
+def test_wgc_backend_passes_one_based_monitor_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WGC 的 monitor_index 是 1 基的，后端要把 0 基序号 +1 再传进去。"""
+    module = pytest.importorskip("windows_capture")
+    captured: dict[str, object] = {}
+
+    class FakeCapture:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+            captured["handlers"] = []
+
+        def event(self, handler) -> None:
+            captured["handlers"].append(handler.__name__)
+
+        def start_free_threaded(self) -> None:
+            return None
+
+    monkeypatch.setattr(module, "WindowsCapture", FakeCapture)
+    backend = WgcBackend(monitor_index=0)
+    backend.start()
+    assert captured["monitor_index"] == 1
+    assert captured["cursor_capture"] is True
+    # 回调名必须正好是这两个，否则 event() 会抛 ValueError
+    assert captured["handlers"] == ["on_frame_arrived", "on_closed"]
 
 
 def test_dxgi_backend_matches_installed_dxcam() -> None:
@@ -3612,7 +3644,11 @@ class WgcBackend(CaptureBackend):
         from windows_capture import WindowsCapture
 
         capture = WindowsCapture(
-            cursor_capture=True, monitor_index=self.monitor_index
+            # windows-capture 2.x 的 monitor_index 是**1 基**的（传 0 会抛
+            # "The monitor index must be greater than zero"），
+            # 而本项目的 monitor_index 统一是 0 基，这里做一次转换。
+            cursor_capture=True,
+            monitor_index=self.monitor_index + 1,
         )
 
         def on_frame_arrived(frame, capture_control) -> None:
@@ -3630,8 +3666,10 @@ class WgcBackend(CaptureBackend):
         def on_closed() -> None:
             return None
 
-        capture.on_frame_arrived(on_frame_arrived)
-        capture.on_closed(on_closed)
+        # windows-capture 2.x 的 event() 按**回调函数名**分派：名字必须正好是
+        # on_frame_arrived / on_closed，名字不对它会抛 ValueError。
+        capture.event(on_frame_arrived)
+        capture.event(on_closed)
         self._capture = capture
         self._control = capture.start_free_threaded()
 
@@ -3764,7 +3802,7 @@ def select_backend(preferred: str | None = None) -> CaptureBackend:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_encoder.py tests/unit/test_capture.py -q`
-Expected: PASS（13 passed）
+Expected: PASS（14 passed）
 
 - [ ] **Step 5: 提交**
 
