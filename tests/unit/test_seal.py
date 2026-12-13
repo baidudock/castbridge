@@ -85,3 +85,10 @@ def test_seal_rejects_a_counter_out_of_range() -> None:
         sealer.seal(b"data", -1)
     with pytest.raises(ValueError):
         sealer.seal(b"data", 1 << 64)
+
+
+def test_seal_rejects_a_non_integer_counter() -> None:
+    """计数器不是整数时必须抛 TypeError，不能让 struct 抛英文异常。"""
+    sealer = Sealer(b"k" * 32)
+    with pytest.raises(TypeError):
+        sealer.seal(b"data", "1")
