@@ -2597,6 +2597,7 @@ git commit -m "feat(sender): 新增最小 bplist00 写入器"
   - `@dataclass(frozen=True) class RtspResponse`：`status: int`、`reason: str`、`headers: dict[str, str]`、`body: bytes`；属性 `ok: bool`（`200 <= status < 300`）
   - `@dataclass(frozen=True) class RtspRequest`：`method: str`、`url: str`、`headers: dict[str, str]`、`body: bytes`
   - `class RtspClient`：`__init__(address: str, port: int = 7000, timeout: float = 5.0)`；`async def connect() -> None`；`async def request(req: RtspRequest) -> RtspResponse`；`async def announce(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def setup(url: str, headers: dict[str, str]) -> RtspResponse`；`async def record(headers: dict[str, str], body: bytes) -> RtspResponse`；`async def flush(headers: dict[str, str]) -> RtspResponse`；`async def send_interleaved(channel: int, payload: bytes) -> None`；`async def close() -> None`
+  - `MAX_INTERLEAVED_PAYLOAD = 0xFFFF`（RTSP interleaved 的负载长度字段是 16 位，单次发送上限）
   - `build_request_line(method: str, url: str, cseq: int) -> bytes`
   - `parse_response(raw: bytes) -> RtspResponse`
   - `content_length(head: bytes) -> int`（从**报文头**取 Content-Length，请求/响应都适用；缺失或非法时返回 0）
@@ -2815,6 +2816,9 @@ LOGGER = get_logger(__name__)
 
 RTSP_VERSION = "RTSP/1.0"
 
+# RTSP interleaved 的负载长度字段是 16 位，单次发送的上限就是 65535 字节。
+MAX_INTERLEAVED_PAYLOAD = 0xFFFF
+
 
 @dataclass(frozen=True)
 class RtspResponse:
@@ -2969,8 +2973,11 @@ class RtspClient:
         """按 RTSP interleaved 格式发送一帧数据（$ + 通道 + 2 字节长度 + 负载）。"""
         if self._writer is None:
             raise RuntimeError("尚未连接")
-        if len(payload) > 0xFFFF:
-            raise ValueError("单帧超过 interleaved 长度上限")
+        if len(payload) > MAX_INTERLEAVED_PAYLOAD:
+            raise ValueError(
+                f"单帧 {len(payload)} 字节超过 interleaved 上限 "
+                f"{MAX_INTERLEAVED_PAYLOAD} 字节"
+            )
         frame = b"$" + bytes([channel]) + struct.pack(">H", len(payload)) + payload
         self._writer.write(frame)
         await self._writer.drain()
@@ -4821,7 +4828,7 @@ git commit -m "test(sender): 新增假电视桩用于协议链路验证"
 - Create: `tests/integration/test_end_to_end.py`
 
 **Interfaces:**
-- Consumes: `castbridge.core.discovery.AirPlayReceiver`、`castbridge.core.config.Settings`、`castbridge.sender.protocol.rtsp.RtspClient`、`castbridge.sender.protocol.seal.Sealer`
+- Consumes: `castbridge.core.discovery.AirPlayReceiver`、`castbridge.core.config.Settings`、`castbridge.sender.protocol.rtsp.RtspClient`、`castbridge.sender.protocol.rtsp.MAX_INTERLEAVED_PAYLOAD`、`castbridge.sender.protocol.seal.Sealer`
 - Produces:
   - `@dataclass(frozen=True) class SessionResult`：`frames_sent: int`、`bytes_sent: int`、`seconds: float`、`stopped_reason: str`
   - `class MirrorSession`：`__init__(receiver: AirPlayReceiver, settings: Settings, sealer: Sealer, client: RtspClient | None = None)`；`async def setup() -> None`；`async def send_frame(payload: bytes) -> int`；`async def run(max_frames: int | None = None, frame_payload: bytes = b"") -> SessionResult`；`async def stop() -> None`
@@ -4923,6 +4930,35 @@ def test_session_setup_url_carries_the_port() -> None:
     assert urls == [f"rtsp://127.0.0.1:{port}/video"]
 
 
+def test_session_rejects_an_oversized_frame_with_a_clear_message() -> None:
+    """帧超过 RTSP interleaved 的上限时要说清大小与上限，不能只抛一个泛化的 ValueError。"""
+
+    async def scenario() -> str:
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            receiver = parse_txt_record("假电视", "127.0.0.1", tv.port, {"features": "1"})
+            session = MirrorSession(
+                receiver=receiver,
+                settings=Settings(fps=60, include_audio=False),
+                sealer=Sealer(b"k" * 32),
+            )
+            await session.setup()
+            try:
+                await session.send_frame(b"\x00" * 70000)
+            except ValueError as exc:
+                return str(exc)
+            finally:
+                await session.stop()
+            raise AssertionError("应当抛出 ValueError")
+        finally:
+            await tv.stop()
+
+    message = asyncio.run(scenario())
+    assert "70024" in message
+    assert "65535" in message
+
+
 def test_probe_shape_follows_setup_order() -> None:
     """SETUP 顺序要能映射成形态名。"""
     from castbridge.sender.probe import choose_shape
@@ -5010,7 +5046,7 @@ from castbridge.core.config import Settings
 from castbridge.core.discovery import AirPlayReceiver
 from castbridge.core.logging import get_logger
 from castbridge.sender.protocol.plist import dumps
-from castbridge.sender.protocol.rtsp import RtspClient
+from castbridge.sender.protocol.rtsp import MAX_INTERLEAVED_PAYLOAD, RtspClient
 from castbridge.sender.protocol.seal import Sealer
 
 LOGGER = get_logger(__name__)
@@ -5101,6 +5137,13 @@ class MirrorSession:
     async def send_frame(self, payload: bytes) -> int:
         """密封并推送一帧，返回本次使用的计数器。"""
         counter, sealed = self._next_sealed(payload)
+        # RTSP interleaved 的长度字段是 16 位，超了会在传输层抛一个泛化的
+        # ValueError；这里提前拦下来，把真正的帧大小与上限说清楚。
+        if len(sealed) > MAX_INTERLEAVED_PAYLOAD:
+            raise ValueError(
+                f"单帧 {len(sealed)} 字节超过 RTSP interleaved 上限 "
+                f"{MAX_INTERLEAVED_PAYLOAD} 字节，发送方需要先分片"
+            )
         await self.client.send_interleaved(0, sealed)
         return counter
 
@@ -5148,7 +5191,7 @@ class MirrorSession:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/integration/test_end_to_end.py -q`
-Expected: PASS（5 passed）
+Expected: PASS（6 passed）
 
 - [ ] **Step 5: 提交**
 
@@ -5162,6 +5205,18 @@ git commit -m "feat(sender): 新增发送会话编排与形态记忆"
 
 **背景**：设计规格第 4.4 节要求「假电视桩……断言送出的帧能被 FFmpeg 解回来」，第 11 节把 M1 的交付物写成「假电视能出画面」。前面的任务里，编码器（Task 12）产出的 FLV 与 avcC（Task 5/6）没有任何下游消费方 —— 送出去的是不透明的字节。本任务补上这一段：把编码器的 FLV 拆成 AirPlay 镜像要的 AVCC 负载，并让假电视真的把画面解出来。
 
+**为什么必须分片**：RTSP interleaved 的负载长度字段是 16 位，单次发送上限 65535 字节，而密封还要多占 24 字节（8 字节计数器前缀 + 16 字节 Poly1305 tag）→ 一个视频包最多 65511 字节。控制器在本机用真实编码器实测（libx264 + ultrafast + zerolatency）：
+
+| 分辨率 | 最大帧 | 最大单个 NAL | 超过 65511 的帧 |
+|---|---|---|---|
+| 320×240@30（本次测试用） | 50,639 | 16,753 | 0 |
+| 1280×720@30 / 6Mbps | 663,057 | 88,398 | 4 |
+| 1920×1080@30 / 15Mbps | 1,586,167 | 210,674 | 4 |
+| 1920×1080@60 / 15Mbps（**项目默认设置**） | 982,033 | 130,370 | 3 |
+| 3840×2160@30 / 30Mbps | 4,848,764 | 610,830 | 5 |
+
+单个 NAL 就可能超过 64KB，所以**按 NAL 切也不够**，只能按字节切。分片只发生在整包字节流上：接收方先读 128 字节的头（偏移 0 是逻辑负载的总长度），再按总长度把后续字节攒齐 —— 与真机「独立视频连接」上的读法一致，M2 若改用 MirrorBridge 式独立视频连接（`dataPort`）时这套读法也不用改。
+
 **Files:**
 - Create: `castbridge/sender/media/__init__.py`
 - Create: `castbridge/sender/media/frames.py`
@@ -5169,18 +5224,22 @@ git commit -m "feat(sender): 新增发送会话编排与形态记忆"
 - Create: `tests/integration/test_picture.py`
 
 **Interfaces:**
-- Consumes: `castbridge.sender.protocol.flv.FlvReader`（Task 5）、`castbridge.sender.protocol.h264.parse_avcc`（Task 6）、`castbridge.sender.session.MirrorSession`（Task 14）、`tests.fake_tv.server.FakeAirPlayTv`（Task 13）
+- Consumes: `castbridge.sender.protocol.flv.FlvReader`（Task 5）、`castbridge.sender.protocol.h264.parse_avcc`（Task 6）、`castbridge.sender.protocol.rtsp.MAX_INTERLEAVED_PAYLOAD`（Task 10）、`castbridge.sender.session.MirrorSession`（Task 14）、`tests.fake_tv.server.FakeAirPlayTv`（Task 13）
 - Produces:
   - `castbridge/sender/media/frames.py`：
     - `VIDEO_HEADER_SIZE = 128`、`KIND_DATA = 0`、`KIND_CODEC = 1`、`SUBTYPE_H264 = b"\x16\x01"`、`FLAG_KEYFRAME = 0x10`
+    - `SEALED_OVERHEAD = 24`（密封一帧多出的字节数：8 字节计数器前缀 + 16 字节 Poly1305 tag）
+    - `MAX_VIDEO_PACKET_SIZE = MAX_INTERLEAVED_PAYLOAD - SEALED_OVERHEAD`（一个视频包能有多大）
     - `@dataclass(frozen=True) class MirrorFrame`：`kind: str`（`"codec"`/`"frame"`）、`payload: bytes`、`keyframe: bool`、`timestamp_ms: int`
     - `class FrameSource`：`feed(chunk: bytes) -> list[MirrorFrame]`
     - `def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes`
+    - `def split_packet(packet: bytes, max_size: int = MAX_VIDEO_PACKET_SIZE) -> list[bytes]`
     - `class VideoStream`：`__init__(width: int, height: int)`、`feed(chunk: bytes) -> list[bytes]`
 - 行为约定：
   1. `FrameSource` 喂入编码器吐出的 FLV 字节后，返回的 `MirrorFrame` 列表里，第一个是 `kind="codec"`（`payload` 是 avcC 记录），之后每个是 `kind="frame"`（`payload` 是 4 字节长度前缀的 AVCC 序列）。FLV 的 `end` 标记不算一帧。
   2. `build_video_packet` 产出 **128 字节头 + 负载**：偏移 0 是负载长度(u32 LE)、4 是类型、5 是标志（`0x10` = 关键帧）、6..7 是子类型、8..15 是时间戳(u64 LE)、16..23 是宽高（各 4 字节 float32 LE），其余是保留区。
   3. `VideoStream.feed` 把一批编码器字节变成一批可以直接送进会话的视频包。
+  4. 一个视频包超过 `MAX_VIDEO_PACKET_SIZE` 时，`VideoStream.feed` 把它按**整包字节流**切成多块（每块不超过上限）；接收方按 128 字节头里的逻辑负载总长度把整包攒回来 —— 切块后拼回去必须与原包逐字节相同。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -5193,16 +5252,20 @@ from __future__ import annotations
 
 import struct
 
+import pytest
+
 from castbridge.sender.media.frames import (
     FLAG_KEYFRAME,
     KIND_CODEC,
     KIND_DATA,
+    MAX_VIDEO_PACKET_SIZE,
     SUBTYPE_H264,
     VIDEO_HEADER_SIZE,
     FrameSource,
     MirrorFrame,
     VideoStream,
     build_video_packet,
+    split_packet,
 )
 from castbridge.sender.protocol.flv import write_header, write_video_tag
 from castbridge.sender.protocol.h264 import build_avcc, parse_avcc
@@ -5276,6 +5339,37 @@ def test_video_stream_returns_ready_to_send_packets() -> None:
     assert len(packets) == 2
     assert packets[0][4] == KIND_CODEC
     assert packets[1][4] == KIND_DATA
+
+
+def test_split_packet_keeps_a_small_packet_whole() -> None:
+    """装得下的时候不该切。"""
+    packet = build_video_packet(MirrorFrame("frame", KEYFRAME_PAYLOAD, True, 1), 320, 240)
+    assert split_packet(packet) == [packet]
+
+
+def test_split_packet_cuts_an_oversized_packet() -> None:
+    """超上限的包要按上限切开，而且拼回去与原包逐字节相同。"""
+    payload = b"\x5a" * (MAX_VIDEO_PACKET_SIZE + 123)
+    packet = build_video_packet(MirrorFrame("frame", payload, True, 1), 320, 240)
+    blocks = split_packet(packet)
+    assert len(blocks) == 2
+    assert all(len(block) <= MAX_VIDEO_PACKET_SIZE for block in blocks)
+    assert b"".join(blocks) == packet
+
+
+def test_split_packet_rejects_a_limit_smaller_than_the_header() -> None:
+    """上限连 128 字节的头都装不下时要报错。"""
+    with pytest.raises(ValueError):
+        split_packet(b"", max_size=VIDEO_HEADER_SIZE)
+
+
+def test_video_stream_splits_oversized_frames() -> None:
+    """视频流要把超大的视频包切开，否则 RTSP interleaved 装不下。"""
+    payload = b"\x01" * (MAX_VIDEO_PACKET_SIZE + 100)
+    flv = write_header() + write_video_tag("frame", 0, payload, keyframe=True)
+    blocks = VideoStream(width=320, height=240).feed(flv)
+    assert len(blocks) == 2
+    assert all(len(block) <= MAX_VIDEO_PACKET_SIZE for block in blocks)
 ```
 
 `tests/integration/test_picture.py`：
@@ -5298,6 +5392,7 @@ from castbridge.sender.media.frames import (
     FLAG_KEYFRAME,
     KIND_CODEC,
     KIND_DATA,
+    MAX_VIDEO_PACKET_SIZE,
     VIDEO_HEADER_SIZE,
     VideoStream,
 )
@@ -5333,6 +5428,50 @@ def _encode_flv(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _encode_large_flv(
+    path: Path, width: int, height: int, fps: int, bitrate_kbps: int
+) -> bytes:
+    """编一段噪点画面：关键帧大到会撑破 RTSP interleaved 的 64KB 上限。"""
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("libx264", rate=fps)
+        context = stream.codec_context
+        context.width = width
+        context.height = height
+        context.pix_fmt = "yuv420p"
+        context.options = {"tune": "zerolatency"}
+        context.bit_rate = bitrate_kbps * 1000
+        for index in range(6):
+            pixels = np.random.randint(0, 256, (height, width, 3), dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+            frame.pts = index
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    return path.read_bytes()
+
+
+def _reassemble(blocks: list[bytes]) -> list[bytes]:
+    """把分块到达的视频包字节流拼回完整的视频包。
+
+    接收方的读法：先读 128 字节的头（偏移 0 是逻辑负载的总长度），再按总长度把
+    后续字节攒齐 —— 与真机「独立视频连接」上的读法一致。
+    """
+    packets: list[bytes] = []
+    buffer = bytearray()
+    for block in blocks:
+        buffer += block
+        while len(buffer) >= VIDEO_HEADER_SIZE:
+            payload_len = struct.unpack_from("<I", buffer, 0)[0]
+            total = VIDEO_HEADER_SIZE + payload_len
+            if len(buffer) < total:
+                break
+            packets.append(bytes(buffer[:total]))
+            del buffer[:total]
+    assert not buffer, f"有 {len(buffer)} 字节没拼完"
+    return packets
+
+
 def _avcc_to_annexb(payload: bytes) -> bytes:
     """AVCC（4 字节长度前缀）转 Annex-B（起始码）。"""
     out = bytearray()
@@ -5360,8 +5499,8 @@ def test_fake_tv_decodes_the_frames_into_a_picture(tmp_path: Path) -> None:
             )
             await session.setup()
             stream = VideoStream(width=WIDTH, height=HEIGHT)
-            for packet in stream.feed(flv):
-                await session.send_frame(packet)
+            for block in stream.feed(flv):
+                await session.send_frame(block)
             await session.stop()
         finally:
             await tv.stop()
@@ -5369,7 +5508,7 @@ def test_fake_tv_decodes_the_frames_into_a_picture(tmp_path: Path) -> None:
         # 那时帧才真的被解开收进 video_frames。
         return tv.session.video_frames
 
-    packets = asyncio.run(scenario())
+    packets = _reassemble(asyncio.run(scenario()))
     assert packets, "假电视一个视频包都没收到"
 
     size, kind = struct.unpack_from("<IB", packets[0], 0)
@@ -5393,6 +5532,64 @@ def test_fake_tv_decodes_the_frames_into_a_picture(tmp_path: Path) -> None:
             decoded.append((frame.width, frame.height))
     assert decoded, "FFmpeg 一个画面都没解出来"
     assert all(size == (WIDTH, HEIGHT) for size in decoded)
+
+
+def test_fake_tv_decodes_a_frame_larger_than_the_interleaved_limit(
+    tmp_path: Path,
+) -> None:
+    """关键帧超过 RTSP interleaved 的 64KB 上限时，要能分块送出并且照样解出画面。
+
+    真实分辨率下这必然发生：实测 1080p@60fps/15Mbps 的关键帧最大 982,033 字节、
+    单个 NAL 最大 130,370 字节 —— 连按 NAL 切都不够，只能按字节切。
+    """
+    flv = _encode_large_flv(tmp_path / "large.flv", 1280, 720, 30, 6000)
+
+    async def scenario() -> list[bytes]:
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            receiver = parse_txt_record("假电视", "127.0.0.1", tv.port, {"features": "1"})
+            session = MirrorSession(
+                receiver=receiver,
+                settings=Settings(fps=60, include_audio=False),
+                sealer=Sealer(b"k" * 32),
+            )
+            await session.setup()
+            stream = VideoStream(width=1280, height=720)
+            blocks = stream.feed(flv)
+            assert len(blocks) > 1, "这一帧应该被切成多块"
+            for block in blocks:
+                assert len(block) <= MAX_VIDEO_PACKET_SIZE
+                await session.send_frame(block)
+            await session.stop()
+        finally:
+            await tv.stop()
+        return tv.session.video_frames
+
+    packets = _reassemble(asyncio.run(scenario()))
+    assert packets, "假电视一个视频包都没收到"
+
+    size, kind = struct.unpack_from("<IB", packets[0], 0)
+    assert kind == KIND_CODEC
+    config = parse_avcc(packets[0][VIDEO_HEADER_SIZE : VIDEO_HEADER_SIZE + size])
+    assert (config.width, config.height) == (1280, 720)
+
+    annexb = bytearray(START_CODE + config.sps + START_CODE + config.pps)
+    for packet in packets[1:]:
+        size, kind, flags = struct.unpack_from("<IBB", packet, 0)
+        assert kind == KIND_DATA
+        if flags & FLAG_KEYFRAME:
+            annexb += START_CODE + config.sps + START_CODE + config.pps
+        annexb += _avcc_to_annexb(packet[VIDEO_HEADER_SIZE : VIDEO_HEADER_SIZE + size])
+
+    out = tmp_path / "decoded_large.h264"
+    out.write_bytes(bytes(annexb))
+    decoded: list[tuple[int, int]] = []
+    with av.open(str(out)) as source:
+        for frame in source.decode(video=0):
+            decoded.append((frame.width, frame.height))
+    assert decoded, "FFmpeg 一个画面都没解出来"
+    assert all(size == (1280, 720) for size in decoded)
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -5431,12 +5628,22 @@ import struct
 from dataclasses import dataclass
 
 from castbridge.sender.protocol.flv import FlvReader
+from castbridge.sender.protocol.rtsp import MAX_INTERLEAVED_PAYLOAD
 
 VIDEO_HEADER_SIZE = 128
 KIND_DATA = 0
 KIND_CODEC = 1
 SUBTYPE_H264 = b"\x16\x01"
 FLAG_KEYFRAME = 0x10
+
+# 密封一帧要多出 24 字节：8 字节计数器前缀（SealedFrame.to_bytes 里的
+# struct.pack(">Q", counter)）+ 16 字节 ChaCha20-Poly1305 tag。
+SEALED_OVERHEAD = 24
+
+# 一个视频包最多能有多大：RTSP interleaved 的长度字段是 16 位（65535 字节），
+# 密封还要占 SEALED_OVERHEAD 字节。真实分辨率下这个上限一定会被碰到 ——
+# 实测 1080p@60fps/15Mbps 的关键帧最大 982,033 字节、单 NAL 最大 130,370 字节。
+MAX_VIDEO_PACKET_SIZE = MAX_INTERLEAVED_PAYLOAD - SEALED_OVERHEAD
 
 
 @dataclass(frozen=True)
@@ -5479,6 +5686,24 @@ def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes:
     return bytes(header) + frame.payload
 
 
+def split_packet(packet: bytes, max_size: int = MAX_VIDEO_PACKET_SIZE) -> list[bytes]:
+    """把一个视频包切成能塞进 RTSP interleaved 的若干块。
+
+    切分只发生在**整包字节流**上：接收方先读 128 字节的头（偏移 0 是逻辑负载的
+    总长度），再按总长度把后续字节攒齐 —— 与真机「独立视频连接」上的读法一致。
+    """
+    if max_size <= VIDEO_HEADER_SIZE:
+        raise ValueError(
+            f"单块上限 {max_size} 字节连 {VIDEO_HEADER_SIZE} 字节的头都装不下"
+        )
+    if len(packet) <= max_size:
+        return [packet]
+    return [
+        packet[start : start + max_size]
+        for start in range(0, len(packet), max_size)
+    ]
+
+
 class VideoStream:
     """把编码器的字节流变成可以直接送进会话的视频包。"""
 
@@ -5489,17 +5714,23 @@ class VideoStream:
         self._source = FrameSource()
 
     def feed(self, chunk: bytes) -> list[bytes]:
-        """喂入编码器吐出的字节，返回这批可以送出的视频包。"""
-        return [
-            build_video_packet(frame, self.width, self.height)
-            for frame in self._source.feed(chunk)
-        ]
+        """喂入编码器吐出的字节，返回这批可以送出的视频包字节块。
+
+        一个视频包超过 RTSP interleaved 的上限时会被切成多块 —— 接收方按 128 字节
+        头里的逻辑负载总长度重新拼回去。
+        """
+        blocks: list[bytes] = []
+        for frame in self._source.feed(chunk):
+            blocks.extend(
+                split_packet(build_video_packet(frame, self.width, self.height))
+            )
+        return blocks
 ```
 
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_frames.py tests/integration/test_picture.py -q`
-Expected: PASS（7 passed）
+Expected: PASS（12 passed）
 
 - [ ] **Step 5: 提交**
 
