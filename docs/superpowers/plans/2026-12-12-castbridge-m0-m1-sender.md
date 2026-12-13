@@ -1373,8 +1373,13 @@ from castbridge.sender.protocol.h264 import (
 SPS = bytes.fromhex("67f4000b91968141fb0110000003001000000300a8f142aa00")
 PPS = bytes.fromhex("68ce0f1920")
 
+# 由 FFmpeg (libx264, 1920x1080, ultrafast) 实际产出的 SPS/PPS
+SPS_1080P = bytes.fromhex("67f40028919680780227e270110000030001000003003c0f1832a0")
+PPS_1080P = bytes.fromhex("68ce0f19")
 
-def test_parse_avcc_reads_sps_and_pps():
+
+def test_parse_avcc_reads_sps_and_pps() -> None:
+    """应从 avcC 里取出 SPS/PPS 并解析出 profile、level 与分辨率。"""
     avcc = build_avcc(SPS, PPS)
     config = parse_avcc(avcc)
     assert config.sps == SPS
@@ -1384,23 +1389,33 @@ def test_parse_avcc_reads_sps_and_pps():
     assert (config.width, config.height) == (320, 240)
 
 
-def test_build_avcc_roundtrip():
+def test_parse_avcc_applies_frame_cropping() -> None:
+    """高度不是 16 的整数倍时必须按裁剪区域修正，1080p 不能被算成 1088。"""
+    config = parse_avcc(build_avcc(SPS_1080P, PPS_1080P))
+    assert (config.width, config.height) == (1920, 1080)
+
+
+def test_build_avcc_roundtrip() -> None:
+    """构造出的 avcC 应以版本 1 开头并包含 SPS/PPS。"""
     avcc = build_avcc(SPS, PPS)
     assert avcc[0] == 1  # configurationVersion
     assert len(avcc) > 7
 
 
-def test_iter_nal_units_splits_by_length():
+def test_iter_nal_units_splits_by_length() -> None:
+    """4 字节长度前缀的 NAL 序列应被正确拆分。"""
     payload = b"\x00\x00\x00\x02\x65\x88" + b"\x00\x00\x00\x03\x41\x9a\x00"
     units = iter_nal_units(payload)
     assert units == [b"\x65\x88", b"\x41\x9a\x00"]
 
 
-def test_iter_nal_units_empty_payload():
+def test_iter_nal_units_empty_payload() -> None:
+    """空负载应返回空列表。"""
     assert iter_nal_units(b"") == []
 
 
-def test_parse_avcc_rejects_truncated():
+def test_parse_avcc_rejects_truncated() -> None:
+    """截断的 avcC 必须抛 ValueError。"""
     try:
         parse_avcc(b"\x01\x64\x00\x1f")
     except ValueError:
@@ -1504,10 +1519,11 @@ def _parse_sps(sps: bytes) -> tuple[int, int, int, int]:
     reader.ue()  # seq_parameter_set_id
 
     chroma_format_idc = 1
+    separate_colour_plane_flag = 0
     if profile_idc in _EXTENDED_PROFILES:
         chroma_format_idc = reader.ue()
         if chroma_format_idc == 3:
-            reader.bit()  # separate_colour_plane_flag
+            separate_colour_plane_flag = reader.bit()
         reader.ue()  # bit_depth_luma_minus8
         reader.ue()  # bit_depth_chroma_minus8
         reader.bit()  # qpprime_y_zero_transform_bypass_flag
@@ -1541,14 +1557,29 @@ def _parse_sps(sps: bytes) -> tuple[int, int, int, int]:
     if not frame_mbs_only:
         reader.bit()  # mb_adaptive_frame_field_flag
     reader.bit()  # direct_8x8_inference_flag
+    crop_left = crop_right = crop_top = crop_bottom = 0
     if reader.bit():  # frame_cropping_flag
-        reader.ue()
-        reader.ue()
-        reader.ue()
-        reader.ue()
+        crop_left = reader.ue()
+        crop_right = reader.ue()
+        crop_top = reader.ue()
+        crop_bottom = reader.ue()
 
     width = (width_mbs_minus1 + 1) * 16
     height = (2 - frame_mbs_only) * (height_map_units_minus1 + 1) * 16
+
+    # 按 H.264 规范 7.4.2.1.1 扣除裁剪区域：高度不是 16 的整数倍时
+    # （例如 1080p 实际是 1088 行裁掉 8 行），不扣就会多报 8 行。
+    chroma_array_type = 0 if separate_colour_plane_flag else chroma_format_idc
+    if chroma_array_type == 0:
+        crop_unit_x = 1
+        crop_unit_y = 2 - frame_mbs_only
+    else:
+        sub_width = 1 if chroma_array_type == 3 else 2
+        sub_height = 1 if chroma_array_type == 3 else 2
+        crop_unit_x = sub_width
+        crop_unit_y = sub_height * (2 - frame_mbs_only)
+    width -= crop_unit_x * (crop_left + crop_right)
+    height -= crop_unit_y * (crop_top + crop_bottom)
     return profile_idc, level_idc, width, height
 
 
@@ -1632,12 +1663,12 @@ def iter_nal_units(payload: bytes) -> list[bytes]:
     return units
 ```
 
-> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出，320×240）实测通过：profile=244、level=11、宽高=320×240。若换用别的 SPS 出现偏差，**以测试为准调整 `_parse_sps` 的位偏移**，不要修改测试里的期望值。
+> 这套 SPS 位域解析已经用真实 SPS（FFmpeg 产出）实测通过：320×240 → profile=244、level=11；640×480 → level=30；1280×720 → level=31；3840×2160 → level=51。1920×1080 原本被算成 1920×1088（高度不是 16 的整数倍，H.264 用 frame cropping 表达），现已按规范 7.4.2.1.1 扣除裁剪区域修正为 1920×1080，并用真实 1080p SPS 加了回归用例。若换用别的 SPS 出现偏差，**以测试为准调整 `_parse_sps` 的位偏移**，不要修改测试里的期望值。
 
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_h264.py -q`
-Expected: PASS（5 passed）
+Expected: PASS（6 passed）
 
 - [ ] **Step 5: 提交**
 
