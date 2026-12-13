@@ -2968,6 +2968,7 @@ git commit -m "feat(sender): 新增 RTSP 会话客户端"
 `tests/unit/test_ntp.py`：
 
 ```python
+import socket
 import struct
 
 from castbridge.sender.timing.ntp import (
@@ -2977,27 +2978,51 @@ from castbridge.sender.timing.ntp import (
 )
 
 
-def test_build_response_has_valid_header():
+def _request(transmit: int = 0) -> bytes:
+    """构造一条 NTP 客户端请求（48 字节）。"""
+    request = bytearray(b"\x1b" + b"\x00" * 47)
+    request[40:48] = struct.pack(">Q", transmit)
+    return bytes(request)
+
+
+def _free_udp_port() -> int:
+    """挑一个当前空闲的 UDP 端口。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def test_build_response_has_valid_header() -> None:
+    """响应头要是 LI=0 / VN=4 / Mode=4(server)。"""
     responder = NtpResponder()
-    request = b"\x1b" + b"\x00" * 47
-    response = responder.build_response(request)
+    response = responder.build_response(_request())
     assert len(response) == 48
     leap, version, mode = response[0] >> 6, (response[0] >> 3) & 0x07, response[0] & 0x07
     assert leap == 0
     assert version == 4
     assert mode == 4  # server
+    assert response[1] == 1  # stratum 1
 
 
-def test_build_response_echoes_transmit_timestamp():
+def test_build_response_echoes_transmit_timestamp() -> None:
+    """客户端的发送时刻要原样抄进响应的源时间戳（第 24 字节起）。"""
     responder = NtpResponder()
-    request = bytearray(b"\x1b" + b"\x00" * 47)
     transmit = 0x12345678
-    request[40:48] = struct.pack(">Q", transmit)
-    response = responder.build_response(bytes(request))
-    assert struct.unpack_from(">Q", response, 32)[0] == transmit
+    response = responder.build_response(_request(transmit))
+    assert struct.unpack_from(">Q", response, 24)[0] == transmit
 
 
-def test_build_response_rejects_short_request():
+def test_build_response_fills_server_timestamps() -> None:
+    """接收与发送时间戳都要落上本机时间。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request(), now=1.0)
+    expected = to_ntp_time(1.0)
+    assert struct.unpack_from(">Q", response, 32)[0] == expected
+    assert struct.unpack_from(">Q", response, 40)[0] == expected
+
+
+def test_build_response_rejects_short_request() -> None:
+    """过短的请求必须抛 ValueError。"""
     responder = NtpResponder()
     try:
         responder.build_response(b"\x00" * 10)
@@ -3006,15 +3031,34 @@ def test_build_response_rejects_short_request():
     raise AssertionError("应当抛出 ValueError")
 
 
-def test_to_ntp_time_converts_epoch():
+def test_to_ntp_time_converts_epoch() -> None:
+    """Unix 秒要正确转成 NTP 纪元的秒。"""
     assert to_ntp_time(0) == NTP_EPOCH_OFFSET
     assert to_ntp_time(1) == NTP_EPOCH_OFFSET + 1
 
 
-def test_responder_counts_answers():
+def test_responder_counts_answers() -> None:
+    """每应答一次计数加一。"""
     responder = NtpResponder()
-    responder.build_response(b"\x1b" + b"\x00" * 47)
+    responder.build_response(_request())
     assert responder.answered == 1
+
+
+def test_responder_answers_over_udp() -> None:
+    """启动后要在 UDP 上真的回一条 NTP 响应。"""
+    port = _free_udp_port()
+    responder = NtpResponder(host="127.0.0.1", port=port, port_count=1)
+    responder.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(3.0)
+            client.sendto(_request(0x11223344), ("127.0.0.1", port))
+            data, _address = client.recvfrom(512)
+    finally:
+        responder.stop()
+    assert len(data) == 48
+    assert data[0] & 0x07 == 4  # Mode = 4 (server)
+    assert struct.unpack_from(">Q", data, 24)[0] == 0x11223344
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -3055,6 +3099,7 @@ class NtpResponder:
     def __init__(
         self, host: str = "0.0.0.0", port: int = 7880, port_count: int = 10
     ) -> None:
+        """记录监听地址与端口区间；真正的绑定发生在 start() 里。"""
         self.host = host
         self.port = port
         self.port_count = max(1, port_count)
@@ -3068,22 +3113,26 @@ class NtpResponder:
         if len(request) < NTP_PACKET_SIZE:
             raise ValueError(f"NTP 请求过短：{len(request)}")
         timestamp = to_ntp_time(time.time() if now is None else now)
+        # 客户端把自己的发送时刻放在请求的第 40 字节起；按 RFC 5905，
+        # 服务端必须把它原样抄进响应的**源时间戳**（第 24 字节起）。
+        client_transmit = struct.unpack_from(">Q", request, 40)[0]
         response = bytearray(NTP_PACKET_SIZE)
-        response[0] = 0x20  # LI=0, VN=4, Mode=4(server)
-        response[1] = 0x00  # stratum 1
+        response[0] = 0x24  # LI=0, VN=4, Mode=4(server)
+        response[1] = 0x01  # stratum 1
         response[2] = 0xEC  # poll
         response[3] = 0x00  # precision
         struct.pack_into(">I", response, 4, 0)  # root delay
         struct.pack_into(">I", response, 8, 0)  # root dispersion
         struct.pack_into(">I", response, 12, 0xEC000000)  # reference id
         struct.pack_into(">Q", response, 16, 0)  # reference timestamp
-        struct.pack_into(">Q", response, 24, 0)  # origin timestamp
-        struct.pack_into(">Q", response, 32, struct.unpack_from(">Q", request, 40)[0])
-        struct.pack_into(">Q", response, 40, timestamp)
+        struct.pack_into(">Q", response, 24, client_transmit)  # 源时间戳
+        struct.pack_into(">Q", response, 32, timestamp)  # 接收时间戳
+        struct.pack_into(">Q", response, 40, timestamp)  # 发送时间戳
         self.answered += 1
         return bytes(response)
 
     def _serve(self, sock: socket.socket) -> None:
+        """在一个 UDP 套接字上循环应答，直到 stop() 被调用。"""
         sock.settimeout(0.5)
         while self._running:
             try:
@@ -3138,7 +3187,7 @@ class NtpResponder:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_ntp.py -q`
-Expected: PASS（5 passed）
+Expected: PASS（7 passed）
 
 - [ ] **Step 5: 提交**
 
