@@ -4283,6 +4283,7 @@ git commit -m "test(sender): 新增假电视桩用于协议链路验证"
 **Files:**
 - Create: `castbridge/sender/session.py`
 - Create: `castbridge/sender/probe.py`
+- Create: `tests/integration/__init__.py`
 - Create: `tests/integration/test_end_to_end.py`
 
 **Interfaces:**
@@ -4599,6 +4600,354 @@ git commit -m "feat(sender): 新增发送会话编排与形态记忆"
 ```
 ---
 
+### Task 14.5: 编码帧源与假电视出画面
+
+**背景**：设计规格第 4.4 节要求「假电视桩……断言送出的帧能被 FFmpeg 解回来」，第 11 节把 M1 的交付物写成「假电视能出画面」。前面的任务里，编码器（Task 12）产出的 FLV 与 avcC（Task 5/6）没有任何下游消费方 —— 送出去的是不透明的字节。本任务补上这一段：把编码器的 FLV 拆成 AirPlay 镜像要的 AVCC 负载，并让假电视真的把画面解出来。
+
+**Files:**
+- Create: `castbridge/sender/media/__init__.py`
+- Create: `castbridge/sender/media/frames.py`
+- Create: `tests/unit/test_frames.py`
+- Create: `tests/integration/test_picture.py`
+
+**Interfaces:**
+- Consumes: `castbridge.sender.protocol.flv.FlvReader`（Task 5）、`castbridge.sender.protocol.h264.parse_avcc`（Task 6）、`castbridge.sender.session.MirrorSession`（Task 14）、`tests.fake_tv.server.FakeAirPlayTv`（Task 13）
+- Produces:
+  - `castbridge/sender/media/frames.py`：
+    - `VIDEO_HEADER_SIZE = 128`、`KIND_DATA = 0`、`KIND_CODEC = 1`、`SUBTYPE_H264 = b"\x16\x01"`、`FLAG_KEYFRAME = 0x10`
+    - `@dataclass(frozen=True) class MirrorFrame`：`kind: str`（`"codec"`/`"frame"`）、`payload: bytes`、`keyframe: bool`、`timestamp_ms: int`
+    - `class FrameSource`：`feed(chunk: bytes) -> list[MirrorFrame]`
+    - `def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes`
+    - `class VideoStream`：`__init__(width: int, height: int)`、`feed(chunk: bytes) -> list[bytes]`
+- 行为约定：
+  1. `FrameSource` 喂入编码器吐出的 FLV 字节后，返回的 `MirrorFrame` 列表里，第一个是 `kind="codec"`（`payload` 是 avcC 记录），之后每个是 `kind="frame"`（`payload` 是 4 字节长度前缀的 AVCC 序列）。FLV 的 `end` 标记不算一帧。
+  2. `build_video_packet` 产出 **128 字节头 + 负载**：偏移 0 是负载长度(u32 LE)、4 是类型、5 是标志（`0x10` = 关键帧）、6..7 是子类型、8..15 是时间戳(u64 LE)、16..23 是宽高（各 4 字节 float32 LE），其余是保留区。
+  3. `VideoStream.feed` 把一批编码器字节变成一批可以直接送进会话的视频包。
+
+- [ ] **Step 1: 写失败测试**
+
+`tests/unit/test_frames.py`：
+
+```python
+"""视频帧源与视频包封装的测试。"""
+
+from __future__ import annotations
+
+import struct
+
+from castbridge.sender.media.frames import (
+    FLAG_KEYFRAME,
+    KIND_CODEC,
+    KIND_DATA,
+    SUBTYPE_H264,
+    VIDEO_HEADER_SIZE,
+    FrameSource,
+    MirrorFrame,
+    VideoStream,
+    build_video_packet,
+)
+from castbridge.sender.protocol.flv import write_header, write_video_tag
+from castbridge.sender.protocol.h264 import build_avcc, parse_avcc
+
+# 由 FFmpeg (libx264, 320x240, ultrafast) 实际产出的 SPS/PPS
+SPS = bytes.fromhex("67f4000b91968141fb0110000003001000000300a8f142aa00")
+PPS = bytes.fromhex("68ce0f1920")
+
+# 一个关键帧的 AVCC 负载：4 字节长度前缀 + 一个 IDR NAL
+KEYFRAME_PAYLOAD = b"\x00\x00\x00\x03\x65\x88\x84"
+
+
+def _flv() -> bytes:
+    """一段 FLV：先是 avcC，再一个关键帧。"""
+    return (
+        write_header()
+        + write_video_tag("config", 0, build_avcc(SPS, PPS))
+        + write_video_tag("frame", 0, KEYFRAME_PAYLOAD, keyframe=True)
+    )
+
+
+def test_frame_source_splits_codec_and_frames() -> None:
+    """帧源要把 avcC 与每个视频帧分开吐出来。"""
+    frames = FrameSource().feed(_flv())
+    assert [frame.kind for frame in frames] == ["codec", "frame"]
+    assert frames[0].payload == build_avcc(SPS, PPS)
+    assert frames[1].payload == KEYFRAME_PAYLOAD
+    assert frames[1].keyframe is True
+
+
+def test_frame_source_codec_payload_parses_as_avcc() -> None:
+    """codec 包的负载必须能被解析成 avcC，拿到 SPS/PPS 与分辨率。"""
+    frames = FrameSource().feed(_flv())
+    config = parse_avcc(frames[0].payload)
+    assert config.sps == SPS
+    assert config.pps == PPS
+    assert (config.width, config.height) == (320, 240)
+
+
+def test_frame_source_ignores_end_tag() -> None:
+    """序列结束标记不是一帧，不该被吐出来。"""
+    frames = FrameSource().feed(_flv() + write_video_tag("end", 33, b""))
+    assert [frame.kind for frame in frames] == ["codec", "frame"]
+
+
+def test_video_packet_header_layout() -> None:
+    """视频包的头：长度、类型、标志、子类型、时间戳、宽高。"""
+    frame = MirrorFrame("frame", KEYFRAME_PAYLOAD, True, 1234)
+    packet = build_video_packet(frame, 320, 240)
+    assert len(packet) == VIDEO_HEADER_SIZE + len(KEYFRAME_PAYLOAD)
+    assert struct.unpack_from("<I", packet, 0)[0] == len(KEYFRAME_PAYLOAD)
+    assert packet[4] == KIND_DATA
+    assert packet[5] == FLAG_KEYFRAME
+    assert packet[6:8] == SUBTYPE_H264
+    assert struct.unpack_from("<Q", packet, 8)[0] == 1234
+    assert struct.unpack_from("<ff", packet, 16) == (320.0, 240.0)
+    assert packet[VIDEO_HEADER_SIZE:] == KEYFRAME_PAYLOAD
+
+
+def test_video_packet_codec_kind() -> None:
+    """codec 包用类型 1。"""
+    frame = MirrorFrame("codec", build_avcc(SPS, PPS), True, 0)
+    packet = build_video_packet(frame, 320, 240)
+    assert packet[4] == KIND_CODEC
+    assert packet[5] == FLAG_KEYFRAME
+
+
+def test_video_stream_returns_ready_to_send_packets() -> None:
+    """视频流直接把编码器的字节变成可以送出的包。"""
+    packets = VideoStream(width=320, height=240).feed(_flv())
+    assert len(packets) == 2
+    assert packets[0][4] == KIND_CODEC
+    assert packets[1][4] == KIND_DATA
+```
+
+`tests/integration/test_picture.py`：
+
+```python
+"""端到端：送过去的帧必须能被假电视解成真正的画面。"""
+
+from __future__ import annotations
+
+import asyncio
+import struct
+from pathlib import Path
+
+import av
+import numpy as np
+
+from castbridge.core.config import Settings
+from castbridge.core.discovery import parse_txt_record
+from castbridge.sender.media.frames import (
+    FLAG_KEYFRAME,
+    KIND_CODEC,
+    KIND_DATA,
+    VIDEO_HEADER_SIZE,
+)
+from castbridge.sender.protocol.h264 import parse_avcc
+from castbridge.sender.protocol.seal import Sealer
+from castbridge.sender.session import MirrorSession
+from tests.fake_tv.server import FakeAirPlayTv
+
+START_CODE = b"\x00\x00\x00\x01"
+WIDTH = 320
+HEIGHT = 240
+
+
+def _encode_flv(path: Path) -> bytes:
+    """用 PyAV（FFmpeg 的 Python 绑定）编一段真能解码的 H.264，包进 FLV。"""
+    with av.open(str(path), "w") as out:
+        stream = out.add_stream("libx264", rate=30)
+        context = stream.codec_context
+        context.width = WIDTH
+        context.height = HEIGHT
+        context.pix_fmt = "yuv420p"
+        context.options = {"tune": "zerolatency"}
+        for index in range(6):
+            pixels = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
+            pixels[:, :, 0] = (index * 37) % 256
+            pixels[:, :, 1] = (index * 11) % 256
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+            frame.pts = index
+            for packet in stream.encode(frame):
+                out.mux(packet)
+        for packet in stream.encode():
+            out.mux(packet)
+    return path.read_bytes()
+
+
+def _avcc_to_annexb(payload: bytes) -> bytes:
+    """AVCC（4 字节长度前缀）转 Annex-B（起始码）。"""
+    out = bytearray()
+    pos = 0
+    while pos < len(payload):
+        size = struct.unpack_from(">I", payload, pos)[0]
+        out += START_CODE + payload[pos + 4 : pos + 4 + size]
+        pos += 4 + size
+    return bytes(out)
+
+
+def test_fake_tv_decodes_the_frames_into_a_picture(tmp_path: Path) -> None:
+    """假电视要能把送过去的帧解成真正的画面 —— 这是 M1 的交付物。"""
+    flv = _encode_flv(tmp_path / "source.flv")
+
+    async def scenario() -> list[bytes]:
+        tv = FakeAirPlayTv()
+        await tv.start()
+        try:
+            receiver = parse_txt_record("假电视", "127.0.0.1", tv.port, {"features": "1"})
+            session = MirrorSession(
+                receiver=receiver,
+                settings=Settings(fps=60, include_audio=False),
+                sealer=Sealer(b"k" * 32),
+            )
+            await session.setup()
+            stream = VideoStream(width=WIDTH, height=HEIGHT)
+            for packet in stream.feed(flv):
+                await session.send_frame(packet)
+            await session.stop()
+            return tv.session.video_frames
+        finally:
+            await tv.stop()
+
+    packets = asyncio.run(scenario())
+    assert packets, "假电视一个视频包都没收到"
+
+    size, kind = struct.unpack_from("<IB", packets[0], 0)
+    assert kind == KIND_CODEC
+    config = parse_avcc(packets[0][VIDEO_HEADER_SIZE : VIDEO_HEADER_SIZE + size])
+    assert (config.width, config.height) == (WIDTH, HEIGHT)
+
+    annexb = bytearray(START_CODE + config.sps + START_CODE + config.pps)
+    for packet in packets[1:]:
+        size, kind, flags = struct.unpack_from("<IBB", packet, 0)
+        assert kind == KIND_DATA
+        if flags & FLAG_KEYFRAME:
+            annexb += START_CODE + config.sps + START_CODE + config.pps
+        annexb += _avcc_to_annexb(packet[VIDEO_HEADER_SIZE : VIDEO_HEADER_SIZE + size])
+
+    out = tmp_path / "decoded.h264"
+    out.write_bytes(bytes(annexb))
+    decoded: list[tuple[int, int]] = []
+    with av.open(str(out)) as source:
+        for frame in source.decode(video=0):
+            decoded.append((frame.width, frame.height))
+    assert decoded, "FFmpeg 一个画面都没解出来"
+    assert all(size == (WIDTH, HEIGHT) for size in decoded)
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_frames.py tests/integration/test_picture.py -q`
+Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.media.frames'`
+
+- [ ] **Step 3: 写实现**
+
+`castbridge/sender/media/__init__.py`：
+
+```python
+"""发送端的媒体层：把编码器的输出变成 AirPlay 镜像要的格式。"""
+```
+
+`castbridge/sender/media/frames.py`：
+
+```python
+"""把编码器的 FLV 字节流变成 AirPlay 镜像要的视频包。
+
+编码器（FFmpeg）吐出来的是 FLV。FLV 视频 tag 的负载本身就是 AirPlay 镜像要的
+AVCC 格式（4 字节长度前缀的 NAL 序列），所以这里要做的只是把 FLV 的外皮拆掉：
+开头那个 config tag 给出 avcC（里面有 SPS/PPS），之后的每个 frame tag 就是一帧。
+
+视频包的形态参考 MirrorBridge（MIT，https://github.com/draczer01/mirrorbridge）
+的镜像视频包：128 字节头 + 负载。头的字段依次是负载长度(u32 LE)、类型、标志、
+子类型、时间戳、宽高（各 4 字节 float32 LE），其余是保留区。类型 1 是 codec 包
+（负载是 avcC），类型 0 是数据包（负载是 AVCC 序列），标志的 0x10 位表示关键帧。
+
+本文件是全新实现，没有复制 MirrorBridge 的代码；上面的链接只是说明线格式的来源。
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+from castbridge.sender.protocol.flv import FlvReader
+
+VIDEO_HEADER_SIZE = 128
+KIND_DATA = 0
+KIND_CODEC = 1
+SUBTYPE_H264 = b"\x16\x01"
+FLAG_KEYFRAME = 0x10
+
+
+@dataclass(frozen=True)
+class MirrorFrame:
+    """一个待发送的视频包的内容。"""
+
+    kind: str
+    payload: bytes
+    keyframe: bool
+    timestamp_ms: int
+
+
+class FrameSource:
+    """把编码器的 FLV 字节流拆成一个个视频包。"""
+
+    def __init__(self) -> None:
+        """创建一个空的帧源。"""
+        self._reader = FlvReader()
+
+    def feed(self, chunk: bytes) -> list[MirrorFrame]:
+        """喂入编码器吐出的字节，返回这批凑齐的视频包。"""
+        frames: list[MirrorFrame] = []
+        for tag in self._reader.feed(chunk):
+            if tag.kind == "config":
+                frames.append(MirrorFrame("codec", tag.data, True, tag.pts_ms))
+            elif tag.kind == "frame":
+                frames.append(MirrorFrame("frame", tag.data, tag.keyframe, tag.pts_ms))
+        return frames
+
+
+def build_video_packet(frame: MirrorFrame, width: int, height: int) -> bytes:
+    """把一个视频包封成 128 字节头 + 负载。"""
+    header = bytearray(VIDEO_HEADER_SIZE)
+    struct.pack_into("<I", header, 0, len(frame.payload))
+    header[4] = KIND_CODEC if frame.kind == "codec" else KIND_DATA
+    header[5] = FLAG_KEYFRAME if frame.keyframe else 0
+    header[6:8] = SUBTYPE_H264
+    struct.pack_into("<Q", header, 8, frame.timestamp_ms)
+    struct.pack_into("<ff", header, 16, float(width), float(height))
+    return bytes(header) + frame.payload
+
+
+class VideoStream:
+    """把编码器的字节流变成可以直接送进会话的视频包。"""
+
+    def __init__(self, width: int, height: int) -> None:
+        """记录画面尺寸。"""
+        self.width = width
+        self.height = height
+        self._source = FrameSource()
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        """喂入编码器吐出的字节，返回这批可以送出的视频包。"""
+        return [
+            build_video_packet(frame, self.width, self.height)
+            for frame in self._source.feed(chunk)
+        ]
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_frames.py tests/integration/test_picture.py -q`
+Expected: PASS（7 passed）
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add castbridge/sender/media tests/unit/test_frames.py tests/integration/test_picture.py
+git commit -m "feat(sender): 新增编码帧源并让假电视解出真实画面"
+```
+
+---
 ### Task 15: CLI 骨架
 
 **Files:**
