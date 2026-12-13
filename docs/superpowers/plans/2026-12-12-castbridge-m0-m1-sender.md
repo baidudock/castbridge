@@ -2961,7 +2961,7 @@ git commit -m "feat(sender): 新增 RTSP 会话客户端"
 - Produces:
   - `NTP_EPOCH_OFFSET = 2208988800`
   - `class NtpResponder`：`__init__(host: str = "0.0.0.0", port: int = 7880, port_count: int = 10)`；`start() -> None`；`stop() -> None`；`build_response(request: bytes, now: float | None = None) -> bytes`；属性 `answered: int`
-  - `to_ntp_time(epoch_seconds: float) -> int`（秒部分）
+  - `to_ntp_time(epoch_seconds: float) -> int`（转成 64 位 NTP 时间戳：高 32 位秒 + 低 32 位小数秒）
 
 - [ ] **Step 1: 写失败测试**
 
@@ -3032,9 +3032,23 @@ def test_build_response_rejects_short_request() -> None:
 
 
 def test_to_ntp_time_converts_epoch() -> None:
-    """Unix 秒要正确转成 NTP 纪元的秒。"""
-    assert to_ntp_time(0) == NTP_EPOCH_OFFSET
-    assert to_ntp_time(1) == NTP_EPOCH_OFFSET + 1
+    """Unix 秒要正确转成 NTP 的 32.32 定点时间戳。"""
+    assert to_ntp_time(0) == NTP_EPOCH_OFFSET << 32
+    assert to_ntp_time(1) == (NTP_EPOCH_OFFSET + 1) << 32
+
+
+def test_to_ntp_time_keeps_fractional_seconds() -> None:
+    """小数秒必须保留 —— 只给整秒会把电视的帧调度量化到 1 秒粒度。"""
+    assert to_ntp_time(0.5) == (NTP_EPOCH_OFFSET << 32) + (1 << 31)
+    assert to_ntp_time(0.25) == (NTP_EPOCH_OFFSET << 32) + (1 << 30)
+
+
+def test_build_response_carries_fractional_seconds() -> None:
+    """响应里的服务端时间戳要真的带上小数秒。"""
+    responder = NtpResponder()
+    response = responder.build_response(_request(), now=1.5)
+    value = struct.unpack_from(">Q", response, 40)[0]
+    assert value == ((NTP_EPOCH_OFFSET + 1) << 32) + (1 << 31)
 
 
 def test_responder_counts_answers() -> None:
@@ -3079,6 +3093,7 @@ Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge.sender.t
 
 from __future__ import annotations
 
+import math
 import socket
 import struct
 import threading
@@ -3089,8 +3104,14 @@ NTP_PACKET_SIZE = 48
 
 
 def to_ntp_time(epoch_seconds: float) -> int:
-    """Unix 秒转 NTP 秒（1900 纪元）。"""
-    return int(epoch_seconds) + NTP_EPOCH_OFFSET
+    """Unix 秒转 64 位 NTP 时间戳（高 32 位秒 + 低 32 位小数秒）。
+
+    小数秒不能省 —— 电视用 NTP 时间安排每一帧的显示时刻，只给整秒会把帧量化到
+    1 秒的粒度，延迟直接失控（UxPlay 的 ntp 实现同样做 32.32 定点）。
+    """
+    seconds = math.floor(epoch_seconds)
+    fraction = int((epoch_seconds - seconds) * (1 << 32))
+    return ((seconds + NTP_EPOCH_OFFSET) << 32) | fraction
 
 
 class NtpResponder:
@@ -3151,7 +3172,7 @@ class NtpResponder:
                 break
 
     def start(self) -> None:
-        """在端口区间上启动应答线程。"""
+        """在端口区间上启动应答线程；一个端口都绑不上时抛 RuntimeError。"""
         if self._running:
             return
         self._running = True
@@ -3169,6 +3190,10 @@ class NtpResponder:
             )
             thread.start()
             self._threads.append(thread)
+        if not self._sockets:
+            # 一个都没绑上却报告「启动成功」会让电视永远问不到时间
+            self._running = False
+            raise RuntimeError(f"NTP 端口 {self.port}-{self.port + self.port_count - 1} 都被占用了")
 
     def stop(self) -> None:
         """停止应答并释放端口。"""
@@ -3187,7 +3212,7 @@ class NtpResponder:
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_ntp.py -q`
-Expected: PASS（7 passed）
+Expected: PASS（9 passed）
 
 - [ ] **Step 5: 提交**
 
