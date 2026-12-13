@@ -10,8 +10,11 @@ import asyncio
 import struct
 from dataclasses import dataclass, field
 
-from castbridge.sender.protocol.rtsp import RtspRequest
+from castbridge.core.logging import get_logger
+from castbridge.sender.protocol.rtsp import RtspRequest, content_length
 from castbridge.sender.protocol.seal import SealedFrame, Sealer
+
+LOGGER = get_logger(__name__)
 
 INTERLEAVED = 0x24
 DEFAULT_TRANSPORT = "RTP/AVP/TCP;unicast;interleaved=0-1"
@@ -35,9 +38,11 @@ class FakeTvSession:
     video_frames: list[bytes] = field(default_factory=list)
     audio_frames: list[bytes] = field(default_factory=list)
     setup_order: list[str] = field(default_factory=list)
+    setup_urls: list[str] = field(default_factory=list)
     headers: dict[str, str] = field(default_factory=dict)
     announced: bool = False
     recorded: bool = False
+    channel_conflicts: list[str] = field(default_factory=list)
 
 
 class FakeAirPlayTv:
@@ -46,22 +51,32 @@ class FakeAirPlayTv:
     def __init__(
         self, host: str = "127.0.0.1", port: int = 0, sealer_key: bytes = b"k" * 32
     ) -> None:
+        """记录监听地址、端口与解密用的密钥。"""
         self.host = host
         self.port = port
         self.session = FakeTvSession()
         self._server: asyncio.AbstractServer | None = None
         self._sealer = Sealer(sealer_key)
-        self._tasks: list[asyncio.Task[None]] = []
+        self._writers: set[asyncio.StreamWriter] = set()
         self._channel_kind: dict[int, str] = {}
 
     async def start(self) -> None:
+        """启动服务，并记下实际监听的端口。"""
         self._server = await asyncio.start_server(self._handle, self.host, self.port)
         self.port = self._server.sockets[0].getsockname()[1]
 
     async def stop(self) -> None:
-        for task in self._tasks:
-            task.cancel()
-        self._tasks.clear()
+        """停止服务，并断开所有还连着的客户端。
+
+        Python 3.12 的 ``Server.wait_closed()`` 会等到所有连接断开为止，客户端不关
+        连接的话这里会永远挂着 —— 所以先把还连着的连接主动断掉。
+        """
+        for writer in list(self._writers):
+            try:
+                writer.close()
+            except Exception:  # noqa: BLE001 - 断开失败不影响收尾
+                LOGGER.debug("断开假电视的客户端连接时出错", exc_info=True)
+        self._writers.clear()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -70,7 +85,9 @@ class FakeAirPlayTv:
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        """处理一条客户端连接：RTSP 请求与 interleaved 数据混排。"""
         buffer = bytearray()
+        self._writers.add(writer)
         try:
             while True:
                 chunk = await reader.read(4096)
@@ -106,15 +123,18 @@ class FakeAirPlayTv:
                         if ":" in line:
                             key, _, value = line.partition(":")
                             headers[key.strip().lower()] = value.strip()
-                    length = int(headers.get("content-length", "0") or 0)
+                    # Content-Length 可能是非法的，要按 0 处理：int() 直接抛出去
+                    # 会把连接协程打死，那客户端就只拿到 EOF，再也收不到应答。
+                    length = content_length(head)
                     if len(buffer) < index + 4 + length:
                         break
                     body = bytes(buffer[index + 4 : index + 4 + length])
                     del buffer[: index + 4 + length]
                     await self._dispatch(RtspRequest(method, url, headers, body), writer)
-        except (asyncio.IncompleteReadError, ConnectionResetError):
+        except (ConnectionError, EOFError, OSError):
             pass
         finally:
+            self._writers.discard(writer)
             writer.close()
 
     def _on_interleaved(self, channel: int, payload: bytes) -> None:
@@ -135,6 +155,7 @@ class FakeAirPlayTv:
     async def _dispatch(
         self, request: RtspRequest, writer: asyncio.StreamWriter
     ) -> None:
+        """处理一条 RTSP 请求并回应答。"""
         cseq = request.headers.get("cseq", "1")
         if request.method == "ANNOUNCE":
             self.session.announced = True
@@ -143,10 +164,20 @@ class FakeAirPlayTv:
         elif request.method == "SETUP":
             kind = "audio" if "audio" in request.url.lower() else "video"
             self.session.setup_order.append(kind)
+            self.session.setup_urls.append(request.url)
             transport = request.headers.get("transport", "")
             channel = first_interleaved_channel(transport)
             if channel is not None:
-                self._channel_kind[channel] = kind
+                previous = self._channel_kind.get(channel)
+                if previous is not None and previous != kind:
+                    # 同一个通道被两个流抢：不能静默改写归属，否则帧会凭空跑到
+                    # 另一个列表里，而且没有任何症状能让人发现。保留先到的绑定，
+                    # 并把冲突记下来。
+                    conflict = f"通道 {channel} 同时被 {previous} 与 {kind} 使用"
+                    self.session.channel_conflicts.append(conflict)
+                    LOGGER.warning("假电视检测到通道冲突：%s", conflict)
+                else:
+                    self._channel_kind[channel] = kind
             await self._reply(
                 writer,
                 200,
@@ -168,6 +199,7 @@ class FakeAirPlayTv:
         cseq: str,
         extra: dict[str, str] | None = None,
     ) -> None:
+        """回一条 RTSP 应答，正文长度固定为 0。"""
         payload = f"RTSP/1.0 {status} {reason}\r\nCSeq: {cseq}\r\n".encode("utf-8")
         for key, value in (extra or {}).items():
             payload += f"{key}: {value}\r\n".encode("utf-8")
