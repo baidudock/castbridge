@@ -15,7 +15,7 @@
 - 本机 FFmpeg **无 `ddagrab`、无 `gfxcapture`**，采集只能走 `windows-capture`(WGC) / `dxcam`(DXGI) / GDI 三级降级。
 - 编码器候选顺序固定：`h264_qsv` → `h264_nvenc` → `h264_mf` → `libx264`。
 - 许可：仓库整体 **GPL-3.0**。凡改编自 MirrorBridge 的文件，**文件头必须保留** MIT 版权声明并注明改编自 `github.com/draczer01/mirrorbridge`。
-- 命名：包名 `castbridge`，测试包 `tests`，全部公开函数/类带类型注解与英文 docstring；面向用户的文案用中文。
+- 命名：包名 `castbridge`，测试包 `tests`，全部公开函数/类带类型注解与 docstring，docstring 统一用中文；面向用户的文案也用中文。
 - 本阶段**不做**：真电视联调（M2）、UxPlay 接收端（M3）、UI/托盘（M4）、Apple TV/FairPlay 路径。
 - 每个任务结束必须 `git commit`，提交信息用 conventional commits + 中文描述。
 - 运行测试统一用：`.\.venv\Scripts\python.exe -m pytest -q`
@@ -130,7 +130,7 @@ def test_subpackages_importable(module: str) -> None:
 - [ ] **Step 2: 运行测试确认失败**
 
 Run: `.\.venv\Scripts\python.exe -m pytest tests/unit/test_package.py -q`
-Expected: FAIL —— `ModuleNotFoundError: No module named 'castbridge'`
+Expected: 收集期 ERROR —— `ModuleNotFoundError: No module named 'castbridge'`（`import castbridge` 写在模块级，尚未实现时 pytest 在收集阶段就报错）
 
 - [ ] **Step 3: 写实现**
 
@@ -231,7 +231,7 @@ Expected: PASS（6 passed）
 - [ ] **Step 5: 提交**
 
 ```bash
-git add pyproject.toml castbridge tests .github README.md
+git add pyproject.toml LICENSE castbridge tests .github README.md
 git commit -m "feat(core): 初始化仓库骨架、打包元数据与 CI"
 ```
 
