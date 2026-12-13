@@ -119,7 +119,7 @@ class RtspClient:
         payload += b"\r\n" + req.body
 
         self._writer.write(payload)
-        await self._writer.drain()
+        await self._drain()
 
         head = await asyncio.wait_for(
             self._reader.readuntil(b"\r\n\r\n"), timeout=self.timeout
@@ -176,14 +176,35 @@ class RtspClient:
             )
         frame = b"$" + bytes([channel]) + struct.pack(">H", len(payload)) + payload
         self._writer.write(frame)
-        await self._writer.drain()
+        await self._drain()
+
+    async def _drain(self) -> None:
+        """把写缓冲刷出去，并给写路径加上超时。
+
+        读路径的 readuntil 早就包了 wait_for，写路径却没有：对端一旦停止读，
+        TCP 发送缓冲填满，drain() 会**一直**挂着 —— 会话既发不出下一帧，也
+        退不出去（stop() 关不掉它）。写路径必须和读路径一样有上界。
+        """
+        if self._writer is None:
+            raise RuntimeError("尚未连接")
+        try:
+            await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+        except TimeoutError as exc:
+            # 写不动了：强制断开，别让关闭阶段卡在「把缓冲刷出去」上。
+            try:
+                self._writer.transport.abort()
+            except Exception:  # noqa: BLE001 - 强制断开失败不影响主流程
+                LOGGER.debug("强制断开 RTSP 连接时出错", exc_info=True)
+            raise TimeoutError(f"写入 RTSP 数据超时（{self.timeout} 秒）") from exc
 
     async def close(self) -> None:
         """关闭连接并释放读写端。"""
         if self._writer is not None:
             self._writer.close()
             try:
-                await self._writer.wait_closed()
+                # 关闭也可能卡住：缓冲里的数据送不出去时，等连接真正关闭会
+                # 一直等下去。给它一个上界，close() 必须能返回。
+                await asyncio.wait_for(self._writer.wait_closed(), timeout=self.timeout)
             except Exception:  # noqa: BLE001 - 关闭失败不影响主流程
                 LOGGER.debug("关闭 RTSP 连接时出错", exc_info=True)
         self._reader = None

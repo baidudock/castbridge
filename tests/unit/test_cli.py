@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from castbridge.core.cli import build_parser, main
-from castbridge.core.discovery import parse_txt_record
+from castbridge.core.cli import SERVICE_SUFFIX, build_parser, main
+from castbridge.core.discovery import SERVICE_TYPE, parse_txt_record
 
 
 def test_parser_has_expected_subcommands() -> None:
@@ -85,6 +85,14 @@ def test_send_matches_device_name_containing_dots(
     )
     assert main(["send", "--device", "Apple TV.2"]) == 3
     assert "不支持" in capsys.readouterr().out
+
+
+def test_service_suffix_is_derived_from_the_discovery_module() -> None:
+    """服务后缀必须由 discovery 的 SERVICE_TYPE 派生，不能两处各写一份。
+
+    两份字面量改一处漏一处，设备名匹配就会静默失配。
+    """
+    assert SERVICE_SUFFIX == "." + SERVICE_TYPE
 
 
 def test_doctor_runs_and_returns_zero(

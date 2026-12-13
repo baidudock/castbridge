@@ -12,7 +12,7 @@ import platform
 import shutil
 import sys
 
-from castbridge.core.discovery import AirPlayReceiver, discover
+from castbridge.core.discovery import SERVICE_TYPE, AirPlayReceiver, discover
 from castbridge.core.logging import get_logger, setup_logging
 from castbridge.sender.encoder import probe_encoders
 
@@ -80,8 +80,10 @@ def _cmd_doctor() -> int:
 
 
 # mDNS 实例名的服务后缀。实例名本身**允许含点号**（RFC 6763 §4.1），
-# 所以要按这个已知后缀剥离，不能按第一个点切。
-SERVICE_SUFFIX = "._airplay._tcp.local."
+# 所以要按这个已知后缀剥离，不能按第一个点切。后缀由 discovery 的
+# SERVICE_TYPE 派生 —— 两处各写一份字面量，改一处漏一处就会让设备名匹配
+# 静默失配。
+SERVICE_SUFFIX = "." + SERVICE_TYPE
 
 
 def _matches_device(item: AirPlayReceiver, device: str) -> bool:

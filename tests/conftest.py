@@ -1,1 +1,1 @@
-"""Shared pytest fixtures for the CastBridge test suite."""
+"""CastBridge 测试套件共用的 pytest 固件。"""

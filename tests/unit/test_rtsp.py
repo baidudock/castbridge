@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -179,3 +180,53 @@ def test_client_reads_response_body_by_response_content_length(
 
     response = asyncio.run(scenario())
     assert response.body == b"abcd"
+
+
+def test_send_interleaved_times_out_when_the_peer_stops_reading() -> None:
+    """对端停止读时，写路径必须按 timeout 报错，不能永远挂着。
+
+    读路径早就包了 wait_for，写路径没有：对端一停读，TCP 发送缓冲填满，
+    drain() 会一直挂着，会话既发不出下一帧，也退不出去。
+    """
+
+    class _BlockingTransport:
+        """记录 abort() 调用的假传输。"""
+
+        def __init__(self) -> None:
+            """初始化标记。"""
+            self.aborted = False
+
+        def abort(self) -> None:
+            """记下强制断开。"""
+            self.aborted = True
+
+    class _BlockingWriter:
+        """模拟一个写不出去的连接：drain() 永远不返回。"""
+
+        def __init__(self) -> None:
+            """准备传输层与写入记录。"""
+            self.transport = _BlockingTransport()
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            """假装写成功。"""
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            """永远不返回，模拟发送缓冲被填满。"""
+            await asyncio.sleep(3600)
+
+    client = RtspClient("1.2.3.4", port=7000, timeout=0.2)
+    writer = _BlockingWriter()
+    client._writer = writer  # type: ignore[assignment]
+
+    async def scenario() -> None:
+        """往一个写不出去的连接里发一帧。"""
+        await client.send_interleaved(0, b"payload")
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        asyncio.run(scenario())
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0, f"写路径阻塞了 {elapsed:.2f} 秒，timeout 没生效"
+    assert writer.transport.aborted is True

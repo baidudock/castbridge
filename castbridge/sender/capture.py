@@ -69,6 +69,9 @@ class WgcBackend(CaptureBackend):
 
     def start(self) -> None:
         """启动 WGC 采集线程。"""
+        if self._capture is not None:
+            # 再 start() 一次会漏掉一个还在跑的采集线程与图形资源。
+            raise RuntimeError("WGC 采集已经在运行，请先 stop()")
         from windows_capture import WindowsCapture
 
         capture = WindowsCapture(
@@ -133,6 +136,9 @@ class DxgiBackend(CaptureBackend):
 
     def start(self) -> None:
         """启动 DXGI 桌面复制采集。"""
+        if self._camera is not None:
+            # 再 start() 一次会漏掉一个还在抓桌面的 DXGI 相机。
+            raise RuntimeError("DXGI 采集已经在运行，请先 stop()")
         import dxcam
 
         # dxcam 0.3 的参数是 device_idx（不是 device_id），而且必须显式要 BGRA：
@@ -188,7 +194,7 @@ class GdiBackend(CaptureBackend):
         offset_y: int = 0,
         queue_size: int = 4,
         read_timeout: float = 2.0,
-        startup_timeout: float = 2.0,
+        startup_timeout: float = 5.0,
     ) -> None:
         """记录采集分辨率、帧率、裁剪原点与队列参数。"""
         self.width = width
@@ -212,6 +218,10 @@ class GdiBackend(CaptureBackend):
 
     def start(self) -> None:
         """拉起 FFmpeg gdigrab 子进程采集桌面，并在后台线程读取帧。"""
+        if self._process is not None:
+            # 再 start() 一次会漏掉一个还在采屏的 FFmpeg 进程（外加它的管道
+            # 与读取线程）。任何重试逻辑都得先 stop()。
+            raise RuntimeError("GDI 采集已经在运行，请先 stop()")
         from castbridge.sender.encoder import EncodeParams, build_capture_command
 
         params = EncodeParams(
@@ -317,6 +327,9 @@ class GdiBackend(CaptureBackend):
 
         FFmpeg 启动失败是**立刻**退出的（例如请求尺寸超过虚拟桌面），必须在这里
         就把错误抛出去，采集后端的降级链才兜得住这种失败。
+
+        进程活着却一帧都没出，同样算失败：静默返回会让上层以为采集正常，
+        接着投出去一路黑屏，而且没有任何报错可查。
         """
         process = self._process
         if process is None:
@@ -328,6 +341,9 @@ class GdiBackend(CaptureBackend):
             if not self._frames.empty():
                 return
             time.sleep(0.02)
+        raise RuntimeError(
+            f"gdigrab 采集在 {self.startup_timeout} 秒内没有产出任何帧：{self._stderr_tail()}"
+        )
 
     def _raise_if_failed(self) -> None:
         """采集子进程已经死掉时抛出 RuntimeError，带上退出码与 stderr 尾巴。"""
@@ -341,6 +357,14 @@ class GdiBackend(CaptureBackend):
     def _describe_exit(self, process: subprocess.Popen[bytes]) -> str:
         """描述采集子进程的退出情况：退出码 + stderr 尾巴。"""
         code = process.poll()
+        if code is None:
+            # 进程还没被回收时 poll() 拿不到退出码。同一次故障在 start() 与
+            # grab() 两条路径上给出两个不同的退出码会把排障带偏，这里等它真的
+            # 退出（最多 2 秒）再取。
+            try:
+                code = process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                return f"gdigrab 采集进程仍在运行但已停止出帧：{self._stderr_tail()}"
         return f"gdigrab 采集进程已退出（退出码 {code}）：{self._stderr_tail()}"
 
     def _stderr_tail(self, limit: int = 500) -> str:
@@ -373,6 +397,7 @@ def select_backend(
     if preferred is not None and preferred not in BACKEND_NAMES:
         raise ValueError(f"未知采集后端 {preferred!r}，可选：{BACKEND_NAMES}")
     order = (preferred,) if preferred is not None else BACKEND_NAMES
+    last_error: Exception | None = None
     for name in order:
         backend: CaptureBackend
         if name == "gdi":
@@ -383,7 +408,8 @@ def select_backend(
             )
         try:
             backend.start()
-        except Exception:  # noqa: BLE001 - 换下一个后端
+        except Exception as exc:  # noqa: BLE001 - 换下一个后端
+            last_error = exc
             LOGGER.warning("采集后端 %s 不可用，尝试下一个", name, exc_info=True)
             try:
                 backend.stop()
@@ -392,4 +418,8 @@ def select_backend(
             continue
         LOGGER.info("使用采集后端 %s", name)
         return backend
-    raise RuntimeError("没有可用的屏幕采集后端")
+    # 三个后端都失败时，最终的报错要带上最后一次失败的原因（FFmpeg 的退出码
+    # 与 stderr 就在里面），否则用户只看到一句「没有可用的屏幕采集后端」，
+    # 无从知道是尺寸越界、驱动缺失还是权限问题。
+    detail = f"：{last_error}" if last_error is not None else ""
+    raise RuntimeError(f"没有可用的屏幕采集后端{detail}") from last_error

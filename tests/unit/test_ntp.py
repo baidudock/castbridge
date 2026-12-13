@@ -75,6 +75,16 @@ def test_to_ntp_time_keeps_fractional_seconds() -> None:
     assert to_ntp_time(0.25) == (NTP_EPOCH_OFFSET << 32) + (1 << 30)
 
 
+def test_build_response_declares_sub_second_precision() -> None:
+    """精度字段必须声明亚秒精度 —— 声明 1 秒精度与实际给出的亚秒时间戳矛盾。
+
+    precision 是 2**-n 秒，n 是有符号的 8 位数：-23 约合 117 纳秒。
+    """
+    responder = NtpResponder()
+    response = responder.build_response(_request())
+    assert struct.unpack_from("b", response, 3)[0] == -23
+
+
 def test_build_response_carries_fractional_seconds() -> None:
     """响应里的服务端时间戳要真的带上小数秒。"""
     responder = NtpResponder()

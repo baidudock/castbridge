@@ -54,7 +54,10 @@ class NtpResponder:
         response[0] = 0x24  # LI=0, VN=4, Mode=4(server)
         response[1] = 0x01  # stratum 1
         response[2] = 0xEC  # poll
-        response[3] = 0x00  # precision
+        # precision：2**-n 秒，n 是有符号的 8 位数。这里声明 -23（约 117 纳秒），
+        # 与实际提供的 32.32 定点亚秒时间戳相符；声明 0x00 等于宣称只有 1 秒
+        # 精度，和「整秒量化会让 <300ms 的目标失效」直接冲突。
+        response[3] = 0xE9  # precision = -23
         struct.pack_into(">I", response, 4, 0)  # root delay
         struct.pack_into(">I", response, 8, 0)  # root dispersion
         struct.pack_into(">I", response, 12, 0xEC000000)  # reference id

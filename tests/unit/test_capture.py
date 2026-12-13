@@ -21,11 +21,12 @@ class _FakePipe:
     「无超时阻塞读」这个缺陷完全藏起来。
     """
 
-    def __init__(self, chunks: list[bytes] | None = None) -> None:
+    def __init__(self, chunks: list[bytes] | None = None, eof: bool = False) -> None:
         """记下要依次吐出的数据。"""
         self._chunks = list(chunks or [])
         self._buffer = bytearray()
         self._closed = threading.Event()
+        self._eof = eof
         self.chunks_served = 0
 
     def read(self, size: int) -> bytes:
@@ -35,6 +36,8 @@ class _FakePipe:
                 self._buffer += self._chunks.pop(0)
                 self.chunks_served += 1
                 continue
+            if self._eof:
+                return b""
             # 没有数据了：阻塞等待，直到管道关闭。
             # 等满 10 秒还没关闭就当 EOF —— 让「无超时阻塞读」的回归表现为
             # 「测试失败」，而不是「CI 永久挂起」。
@@ -191,23 +194,29 @@ def test_select_backend_gives_up_when_gdi_capture_dies(
 def test_gdi_backend_grab_returns_none_without_frames(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """管道里没有帧时 grab() 要返回 None，不能一直阻塞。"""
+    """管道里没有新帧时 grab() 要返回 None，不能一直阻塞。
+
+    采集先产出一帧让 start() 通过启动检查，把这一帧取走之后再 grab()，
+    就必须按 read_timeout 返回 None。
+    """
+    frame = b"\x09" * (8 * 8 * 4)
 
     def fake_popen(command, stdout=None, stderr=None):
         return _FakePopen(
-            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
         )
 
     monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
     backend = GdiBackend(
-        width=64, height=64, fps=1, read_timeout=0.2, startup_timeout=0.1
+        width=8, height=8, fps=1, read_timeout=0.2, startup_timeout=1.0
     )
     backend.start()
     try:
+        assert backend.grab() is not None
         started = time.monotonic()
-        frame = backend.grab()
+        empty = backend.grab()
         elapsed = time.monotonic() - started
-        assert frame is None
+        assert empty is None
         # 光断言「返回 None」不够：把 grab() 改回无超时的阻塞管道读，一样会返回
         # None，只是晚了 10 秒。所以必须同时断言耗时上界。
         assert elapsed < 0.2 + 0.5, f"grab() 阻塞了 {elapsed:.2f} 秒，没有按 read_timeout 返回"
@@ -273,6 +282,106 @@ def test_gdi_backend_passes_offsets_to_the_capture_command(
         assert captured["offset_y"] == 8
     finally:
         backend.stop()
+
+
+def test_gdi_backend_start_refuses_to_run_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同一个后端不能 start() 两次 —— 第二次会漏掉一个持续采屏的 FFmpeg 进程。"""
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([frame]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=8, height=8, fps=1, startup_timeout=1.0)
+    backend.start()
+    try:
+        with pytest.raises(RuntimeError):
+            backend.start()
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_start_fails_when_no_frame_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """进程活着却一帧都没出时 start() 必须报错 —— 静默成功会一路黑屏。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(
+            command, stdout=_FakePipe([]), stderr=stderr, returncode=None
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(width=8, height=8, fps=1, startup_timeout=0.2)
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            backend.start()
+        assert "没有产出任何帧" in str(excinfo.value)
+    finally:
+        backend.stop()
+
+
+def test_gdi_backend_reports_the_real_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """采集进程刚死时，报错里要给出真的退出码，不能是 None。"""
+
+    class _LateExitPopen(_FakePopen):
+        """退出码要等 wait() 才给得出的假进程。"""
+
+        def poll(self) -> int | None:
+            """退出前一直报「还活着」。"""
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            """等一会儿才真的退出。"""
+            self.returncode = 7
+            return self.returncode
+
+    frame = b"\x09" * (8 * 8 * 4)
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _LateExitPopen(
+            command,
+            stdout=_FakePipe([frame], eof=True),
+            stderr=stderr,
+            returncode=None,
+        )
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    backend = GdiBackend(
+        width=8, height=8, fps=1, read_timeout=0.5, startup_timeout=1.0
+    )
+    backend.start()
+    try:
+        # 先把启动检查用的那一帧取走
+        assert backend.grab() is not None
+        with pytest.raises(RuntimeError) as excinfo:
+            backend.grab()
+        assert "退出码 7" in str(excinfo.value)
+    finally:
+        backend.stop()
+
+
+def test_select_backend_reports_why_every_backend_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """三级降级全挂时，最终的报错要带上最后一次失败的原因。"""
+
+    def fake_popen(command, stdout=None, stderr=None):
+        return _FakePopen(command, stdout=_FakePipe([]), stderr=stderr, returncode=1)
+
+    monkeypatch.setattr("castbridge.sender.capture.subprocess.Popen", fake_popen)
+    with pytest.raises(RuntimeError) as excinfo:
+        select_backend("gdi")
+    message = str(excinfo.value)
+    assert "没有可用的屏幕采集后端" in message
+    # 失败原因（FFmpeg 的退出码与 stderr 尾巴）必须能被用户看到
+    assert "退出码 1" in message
 
 
 def test_select_backend_passes_offsets_to_gdi(
